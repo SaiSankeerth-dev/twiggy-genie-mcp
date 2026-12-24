@@ -294,16 +294,18 @@ export async function runGenieAgent(
     }
   }
 
-  // --- 1. Confirmation handling (strictly separates ordinary vs high-value approval) ---
+  // --- 1. Confirmation handling (strictly separates ordinary vs high-value approval, ignores negated/conditional replies) ---
+  const hasNegationOrCondition = /\b(don't|do not|dont|wait|hold on|not yet|but|change|instead|first|before)\b/i.test(low);
   const isExplicitHighValueConfirm =
+    !hasNegationOrCondition &&
     Boolean(state.pending_high_value && state.pending_high_value_total) &&
     (/confirm\s+high\s+value|approve\s+high\s+value/i.test(low) ||
       (state.pending_high_value_total != null &&
         new RegExp(`\\b${state.pending_high_value_total}\\b`).test(low.replace(/,/g, ''))));
 
-  const isOrdinaryConfirm = /^(yes|yeah|yep|confirm|go ahead|place (the )?order|haan|ha|ok confirm|order kar do|confirm order)\b/i.test(
-    low
-  );
+  const isOrdinaryConfirm =
+    !hasNegationOrCondition &&
+    /^(yes|yeah|yep|confirm|go ahead|place (the )?order|haan|ha|ok confirm|order kar do|confirm order)\b/i.test(low);
 
   if ((isExplicitHighValueConfirm || isOrdinaryConfirm) && state.pending_confirmation_id) {
     if (state.pending_high_value && !isExplicitHighValueConfirm) {

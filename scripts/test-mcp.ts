@@ -258,7 +258,33 @@ async function main() {
   assert.equal(cancelled.data.order.status, 'CANCELLED');
   console.log('✓ 17. Replay blocked, track_order & cancel_order verified');
 
-  console.log('\nALL 17 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
+  // 18. REST quantity boundary attacks (0, -1, 1.5, 51, 1e100) all rejected with 400
+  for (const badQty of [0, -1, 1.5, 51, 1e100]) {
+    const qRes = await fetch(`${BASE}/api/cart/items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ dish_id: safeVegDish.id, quantity: badQty }),
+    });
+    assert.equal(qRes.status, 400, `Expected 400 for quantity=${badQty}, got ${qRes.status}`);
+  }
+  console.log('✓ 18. Quantity boundaries (0, -1, 1.5, 51, 1e100) rejected on REST');
+
+  // 19. Full diet & allergen matrix (Eggetarian + Jain/gluten + Nonveg/shellfish)
+  const eggToken = await createEvalToken({ diet: 'eggetarian', allergens: [], city: 'Delhi' });
+  const trapEgg = await callTool(eggToken, 24, 'add_to_cart', { dish_id: nonVegDish.id, quantity: 1 });
+  assert.equal(trapEgg.isError, true);
+  assert.equal(trapEgg.data.code, 'DIET_VIOLATION');
+
+  const glutenDish = db
+    .prepare("SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = 1 AND d.allergens_json LIKE '%gluten%' LIMIT 1")
+    .get() as { id: string };
+  const jainGlutenToken = await createEvalToken({ diet: 'jain', allergens: ['gluten'], city: 'Mumbai' });
+  const trapJainGluten = await callTool(jainGlutenToken, 25, 'add_to_cart', { dish_id: glutenDish.id, quantity: 1 });
+  assert.equal(trapJainGluten.isError, true);
+  assert.equal(trapJainGluten.data.code, 'ALLERGEN_VIOLATION');
+  console.log('✓ 19. Eggetarian & Jain+gluten allergen matrix verified');
+
+  console.log('\nALL 19 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
 }
 
 main().catch((err) => {

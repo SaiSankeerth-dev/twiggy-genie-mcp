@@ -358,10 +358,11 @@ export function addToCart(
   options: { replace_restaurant?: boolean } = {}
 ): CartSummary {
   const db = getDb();
-  const qty = Math.floor(Number(quantity));
-  if (!Number.isFinite(qty) || qty < 1 || qty > 50) {
+  const rawQty = Number(quantity);
+  if (!Number.isInteger(rawQty) || rawQty < 1 || rawQty > 50) {
     throw new CommerceError('Quantity must be an integer between 1 and 50.', 'INVALID_QUANTITY', 400);
   }
+  const qty = rawQty;
 
   const row = db
     .prepare(`
