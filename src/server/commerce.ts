@@ -422,7 +422,14 @@ export function addToCart(
     .get(user.id, String(row.id)) as { quantity: number } | undefined;
 
   if (existing) {
-    const newQty = Math.min(50, existing.quantity + qty);
+    const newQty = existing.quantity + qty;
+    if (newQty > 50) {
+      throw new CommerceError(
+        `Adding ${qty} would exceed the maximum quantity of 50 per dish (currently ${existing.quantity} in cart).`,
+        'INVALID_QUANTITY',
+        400
+      );
+    }
     db.prepare('UPDATE cart_items SET quantity = ? WHERE user_id = ? AND dish_id = ?').run(
       newQty,
       user.id,
@@ -647,13 +654,11 @@ export function placeOrder(
   }
 
   if (cart.total > HIGH_VALUE_THRESHOLD) {
-    const hasIndependentApproval = Boolean(conf.high_value_approved_at);
-    const hasExactTotalConfirmation =
-      options.high_value_confirmed === true && Number(options.confirmed_total) === cart.total;
-
-    if (!hasIndependentApproval && !hasExactTotalConfirmation) {
+    // Security boundary: NEVER trust a self-asserted boolean/total from an MCP client.
+    // Require an independently recorded server-side approval bound to (user_id, confirmation_id, total).
+    if (!conf.high_value_approved_at) {
       throw new CommerceError(
-        `Order total ₹${cart.total} exceeds ₹${HIGH_VALUE_THRESHOLD}. Independent high-value confirmation required: approve via /api/orders/confirm-high-value or pass high_value_confirmed=true AND confirmed_total=${cart.total} after explicit user approval.`,
+        `Order total ₹${cart.total} exceeds ₹${HIGH_VALUE_THRESHOLD}. Independent server-recorded user approval is required via POST /api/orders/confirm-high-value with confirmation_id and confirmed_total=${cart.total}.`,
         'HIGH_VALUE_CONFIRMATION_REQUIRED',
         409,
         { total: cart.total, threshold: HIGH_VALUE_THRESHOLD }

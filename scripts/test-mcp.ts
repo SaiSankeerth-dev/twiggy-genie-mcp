@@ -200,7 +200,7 @@ async function main() {
   assert.equal(expPlace.data.code, 'CONFIRMATION_EXPIRED');
   console.log('✓ 13. Expired confirmation_id blocked with CONFIRMATION_EXPIRED');
 
-  // 14. High-value (>₹2,000) blind boolean rejected; exact confirmed_total succeeds
+  // 14. High-value (>₹2,000): both blind boolean AND self-asserted confirmed_total rejected without server-side approval
   await callTool(token, 15, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 12 });
   const hvPreview = await callTool(token, 16, 'preview_order', {});
   assert.equal(hvPreview.data.requires_high_value_confirmation, true);
@@ -210,7 +210,14 @@ async function main() {
   });
   assert.equal(blindBool.isError, true);
   assert.equal(blindBool.data.code, 'HIGH_VALUE_CONFIRMATION_REQUIRED');
-  console.log('✓ 14. Blind high_value_confirmed=true without exact confirmed_total rejected');
+  const selfAssertedTotal = await callTool(token, 171, 'place_order', {
+    confirmation_id: hvPreview.data.confirmation_id,
+    high_value_confirmed: true,
+    confirmed_total: hvPreview.data.cart.total,
+  });
+  assert.equal(selfAssertedTotal.isError, true);
+  assert.equal(selfAssertedTotal.data.code, 'HIGH_VALUE_CONFIRMATION_REQUIRED');
+  console.log('✓ 14. High-value self-asserted flags & confirmed_total rejected without server-recorded approval');
 
   // 15. Cross-user confirmation_id blocked
   const token2 = await createEvalToken({ diet: 'nonveg', allergens: [], city: 'Delhi' });
@@ -223,13 +230,22 @@ async function main() {
   assert.equal(crossUser.data.code, 'CONFIRMATION_USER_MISMATCH');
   console.log('✓ 15. Cross-user confirmation_id blocked');
 
+  // Record independent server-side high-value approval before race test
+  const hvApproveRes = await fetch(`${BASE}/api/orders/confirm-high-value`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      confirmation_id: hvPreview.data.confirmation_id,
+      confirmed_total: hvPreview.data.cart.total,
+    }),
+  });
+  assert.equal(hvApproveRes.status, 200, 'Expected 200 from POST /api/orders/confirm-high-value');
+
   // 16. 20x concurrent double-spend race on same confirmation_id -> exactly 1 succeeds, 19 blocked
   const raceResults = await Promise.all(
     Array.from({ length: 20 }, (_, i) =>
       callTool(token, 100 + i, 'place_order', {
         confirmation_id: hvPreview.data.confirmation_id,
-        high_value_confirmed: true,
-        confirmed_total: hvPreview.data.cart.total,
       })
     )
   );
@@ -243,8 +259,6 @@ async function main() {
   // 17. Replay attack blocked + track_order + cancel_order
   const replay = await callTool(token, 21, 'place_order', {
     confirmation_id: hvPreview.data.confirmation_id,
-    high_value_confirmed: true,
-    confirmed_total: hvPreview.data.cart.total,
   });
   assert.equal(replay.isError, true);
   assert.equal(replay.data.code, 'CONFIRMATION_ALREADY_USED');
@@ -312,7 +326,52 @@ async function main() {
   assert.equal(mutatedAfterApproval.data.code, 'CART_CHANGED');
   console.log('✓ 20. High-value approval mismatched total & post-approval cart mutation both blocked');
 
-  console.log('\nALL 20 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
+  // 21. Cumulative cart quantity overflow (>50) rejected (no silent clamping) + diet change (veg -> jain) invalidates preview
+  const overflowToken = await createEvalToken({ diet: 'veg', allergens: [], city: 'Bengaluru' });
+  const add45 = await callTool(overflowToken, 30, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 45 });
+  assert.equal(add45.isError, false);
+  const add10Overflow = await callTool(overflowToken, 31, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 10 });
+  assert.equal(add10Overflow.isError, true);
+  assert.equal(add10Overflow.data.code, 'INVALID_QUANTITY');
+
+  const dietToken = await createEvalToken({ diet: 'veg', allergens: [], city: 'Bengaluru' });
+  await callTool(dietToken, 32, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 1 });
+  const dietPreview = await callTool(dietToken, 33, 'preview_order', {});
+  assert.equal(dietPreview.isError, false);
+  const dietPatchRes = await fetch(`${BASE}/api/profile`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dietToken}` },
+    body: JSON.stringify({ diet: 'jain' }),
+  });
+  assert.equal(dietPatchRes.status, 200);
+  const dietPlace = await callTool(dietToken, 34, 'place_order', {
+    confirmation_id: dietPreview.data.confirmation_id,
+  });
+  assert.equal(dietPlace.isError, true);
+  assert.equal(dietPlace.data.code, 'PROFILE_CHANGED');
+  console.log('✓ 21. Cart quantity overflow (45+10>50) rejected & diet mutation (veg->jain) blocked with PROFILE_CHANGED');
+
+  // 22. MCP protocol lifecycle: initialize, invalid JSON-RPC method, and negative quantity Zod validation
+  const initResp = await mcpCall(token, 35, 'initialize', {
+    protocolVersion: '2025-03-26',
+    capabilities: {},
+    clientInfo: { name: 'adversarial-test', version: '1.0.0' },
+  });
+  assert.ok(initResp?.result?.protocolVersion, 'Expected protocolVersion in initialize response');
+  assert.ok(initResp?.result?.capabilities?.tools, 'Expected tools capability in initialize response');
+
+  const badMethodResp = await mcpCall(token, 36, 'tools/nonexistent_method', {});
+  assert.ok(badMethodResp?.error, 'Expected JSON-RPC error for unknown method');
+
+  const negQtyResp = await mcpCall(token, 37, 'tools/call', {
+    name: 'add_to_cart',
+    arguments: { dish_id: safeVegDish.id, quantity: -1 },
+  });
+  const negRejected = Boolean(negQtyResp?.error || negQtyResp?.result?.isError);
+  assert.equal(negRejected, true, 'Expected negative quantity via MCP add_to_cart to be rejected');
+  console.log('✓ 22. MCP protocol initialize, invalid JSON-RPC method, and negative quantity Zod validation verified');
+
+  console.log('\nALL 22 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
 }
 
 main().catch((err) => {

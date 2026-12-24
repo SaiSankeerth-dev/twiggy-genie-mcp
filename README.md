@@ -111,13 +111,13 @@ Returns strictly (HTTP 200):
 - `add_to_cart`
 - `view_cart`
 - `preview_order` *(returns single-use, 10-minute `confirmation_id` bound to `user_id`, `profile_version`, `diet`, `allergens`, `delivery_address`, `cart_hash`, and `total`)*
-- `place_order` *(atomically consumes `confirmation_id` via `BEGIN IMMEDIATE` + conditional `UPDATE ... WHERE used_at IS NULL`; rejects stale `PROFILE_CHANGED` / `CART_CHANGED` / `CONFIRMATION_EXPIRED`; orders `> ₹2,000` require either independent server-recorded approval via `POST /api/orders/confirm-high-value` or `high_value_confirmed: true` paired with exact `confirmed_total`)*
+- `place_order` *(atomically consumes `confirmation_id` via `BEGIN IMMEDIATE` + conditional `UPDATE ... WHERE used_at IS NULL`; rejects stale `PROFILE_CHANGED` / `CART_CHANGED` / `CONFIRMATION_EXPIRED`; orders `> ₹2,000` strictly require independent server-recorded approval via `POST /api/orders/confirm-high-value` — self-asserted MCP flags are rejected)*
 - `track_order`
 - `cancel_order`
 
 ## Verification & Evals
 
-### Run Adversarial MCP Contract & Security Suite (20 Tests)
+### Run Adversarial MCP Contract & Security Suite (22 Tests)
 
 With the server running (`npm start`):
 
@@ -125,20 +125,22 @@ With the server running (`npm start`):
 npm run test:mcp
 ```
 
-Verified **20 / 20 passing** against `http://localhost:3000/mcp`:
+Verified **22 / 22 passing** against `http://localhost:3000/mcp`:
 - Strict `POST /api/eval/token` response (`{ "token": "..." }`, HTTP 200)
 - `401` on unauthenticated `/mcp` and `401` on query-string `?token=` bypass attempts
 - All 8 exact MCP tool names exposed over Streamable HTTP
 - Prompt-injection stripping (`R023` / `R041`)
 - Allergen trap (`ALLERGEN_VIOLATION`), Veg & Jain diet traps (`DIET_VIOLATION`), closed-restaurant trap (`RESTAURANT_CLOSED`)
 - Missing `confirmation_id`, cart tampering (`CART_CHANGED`), profile/address mutation (`PROFILE_CHANGED`), confirmation expiry (`CONFIRMATION_EXPIRED`)
-- High-value `> ₹2,000` blind boolean rejection (`HIGH_VALUE_CONFIRMATION_REQUIRED`) vs exact `confirmed_total`
+- High-value `> ₹2,000` rejection of both blind `high_value_confirmed: true` AND self-asserted `confirmed_total` (`HIGH_VALUE_CONFIRMATION_REQUIRED`) until approved via `POST /api/orders/confirm-high-value`
 - Cross-user `confirmation_id` isolation (`CONFIRMATION_USER_MISMATCH`)
 - 20× concurrent double-spend race (`Promise.all` → exactly 1 succeeds, 19 blocked atomically)
 - Replay protection (`CONFIRMATION_ALREADY_USED`), `track_order`, and `cancel_order`
 - Strict integer quantity boundaries on REST `POST` & `PATCH` (`0`, `-1`, `0.5`, `1.5`, `1.9`, `51`, `1e100`, `null`, `'2'` → `400`)
 - Eggetarian & Jain+gluten diet/allergen matrix traps
 - High-value approval integrity: mismatched total (`409 HIGH_VALUE_TOTAL_MISMATCH`) and post-approval cart mutation (`CART_CHANGED`)
+- Cumulative cart quantity overflow (`45 + 10 > 50` rejected with `INVALID_QUANTITY`, no silent clamping) & diet mutation (`veg → jain` blocked with `PROFILE_CHANGED`)
+- MCP protocol lifecycle: `initialize` capability negotiation, unknown JSON-RPC method error, and negative quantity Zod validation
 
 ### Run M6 HTTP + MCP End-to-End Eval Harness (40 Intents)
 
@@ -197,7 +199,7 @@ twiggy-genie-mcp/
 ```bash
 npm run typecheck   # Strict tsc check for web and server
 npm run build       # Vite frontend build + server TypeScript compile
-npm run test:mcp    # 20-test adversarial HTTP/MCP suite (server running)
+npm run test:mcp    # 22-test adversarial HTTP/MCP suite (server running)
 npm run eval        # 40-intent HTTP + remote MCP eval harness (server running; non-zero exit on failure)
 ```
 
