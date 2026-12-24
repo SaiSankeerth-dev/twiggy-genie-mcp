@@ -1,0 +1,23 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-twiggy-50: #fff4ed;
+  --color-twiggy-100: #ffe6d5;
+  --color-twiggy-500: #ff5a1f;
+  --color-twiggy-600: #e6460f;
+  --color-twiggy-700: #c23508;
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background-color: #d6d3d1;
+  border-radius: 9999px;
+}
