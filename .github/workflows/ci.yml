@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Typecheck, Build, Eval & MCP Contract Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck web and server
+        run: npm run typecheck
+
+      - name: Build frontend and server
+        run: npm run build
+
+      - name: Run 40-intent M6 evaluation harness
+        run: npm run eval
+
+      - name: Upload eval report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: eval-results.json
+          if-no-files-found: warn
+
+      - name: Run live MCP contract & guardrail tests
+        env:
+          PORT: 3000
+          BASE_URL: http://127.0.0.1:3000
+          ORDER_STAGE_MS: 8000
+          DATABASE_PATH: ./data/ci-twiggy.db
+        run: |
+          npm start > /tmp/twiggy-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+
+          READY=0
+          for i in $(seq 1 30); do
+            if node -e "fetch('http://127.0.0.1:3000/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"; then
+              READY=1
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "Server failed to become healthy:"
+            cat /tmp/twiggy-server.log
+            exit 1
+          fi
+
+          npm run test:mcp
