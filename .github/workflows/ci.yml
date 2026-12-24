@@ -31,7 +31,7 @@ jobs:
       - name: Build frontend and server
         run: npm run build
 
-      - name: Run live HTTP + MCP eval harness (40 intents) and adversarial security suite (19 tests)
+      - name: Run live HTTP + MCP eval harness (40 intents) and adversarial security suite (20 tests)
         env:
           PORT: 3000
           BASE_URL: http://127.0.0.1:3000
