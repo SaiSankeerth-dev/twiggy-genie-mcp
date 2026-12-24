@@ -1,0 +1,370 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getDb, PROJECT_ROOT, CITY_COORDS } from './db.js';
+import {
+  type AuthenticatedRequest,
+  createEvalUserAndToken,
+  loginUser,
+  requireAuth,
+  signupUser,
+  updateUserProfile,
+} from './auth.js';
+import {
+  CommerceError,
+  addToCart,
+  cancelOrder,
+  clearCart,
+  getMenu,
+  getUserOrderPreferences,
+  listOrders,
+  orderEvents,
+  placeOrder,
+  previewOrder,
+  searchRestaurants,
+  trackOrder,
+  updateCartItemQuantity,
+  viewCart,
+} from './commerce.js';
+import { handleMcpHttpRequest } from './mcp.js';
+import { resetAgentState, runGenieAgent } from './agent.js';
+import { addGroupOrderItem, createGroupOrder, getGroupOrder } from './group.js';
+
+// Initialize & seed DB immediately on startup
+getDb();
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '1mb' }));
+
+// Health check
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'twiggy-genie',
+    mcp_endpoint: '/mcp',
+    cities: Object.keys(CITY_COORDS),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// ==========================================
+// REQUIRED AUTOMATED EVAL CONTRACT
+// POST /api/eval/token
+// ==========================================
+app.post('/api/eval/token', (req, res) => {
+  try {
+    const body = req.body || {};
+    const { token, user } = createEvalUserAndToken({
+      diet: body.diet,
+      allergens: body.allergens,
+      city: body.city,
+      budget: body.budget,
+      address: body.address,
+      name: body.name,
+    });
+    res.status(201).json({ token, user });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create eval token' });
+  }
+});
+
+// ==========================================
+// MCP REMOTE ENDPOINT (Streamable HTTP)
+// ==========================================
+app.post('/mcp', (req, res) => {
+  void handleMcpHttpRequest(req, res);
+});
+app.get('/mcp', (_req, res) => {
+  res.status(405).json({ error: 'Use POST /mcp with Authorization: Bearer <token> (Streamable HTTP).' });
+});
+app.delete('/mcp', (_req, res) => {
+  res.status(405).json({ error: 'Stateless MCP endpoint.' });
+});
+
+// ==========================================
+// AUTH & PROFILE ROUTES (M1)
+// ==========================================
+app.post('/api/auth/signup', (req, res) => {
+  try {
+    const result = signupUser(req.body || {});
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Signup failed' });
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const result = loginUser(String(email || ''), String(password || ''));
+    res.json(result);
+  } catch (err) {
+    res.status(401).json({ error: err instanceof Error ? err.message : 'Login failed' });
+  }
+});
+
+app.get('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+  res.json({
+    user: req.user,
+    preferences: getUserOrderPreferences(req.user!),
+  });
+});
+
+app.patch('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const updated = updateUserProfile(req.user!.id, req.body || {});
+    res.json({ user: updated });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Update failed' });
+  }
+});
+
+// ==========================================
+// COMMERCE API ROUTES (M2)
+// ==========================================
+app.get('/api/restaurants', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const q = req.query;
+    const restaurants = searchRestaurants(req.user!, {
+      query: typeof q.query === 'string' ? q.query : undefined,
+      city: typeof q.city === 'string' ? q.city : req.user!.city,
+      cuisine: typeof q.cuisine === 'string' ? q.cuisine : undefined,
+      veg_only: q.veg_only === 'true',
+      max_price: q.max_price ? Number(q.max_price) : undefined,
+      min_rating: q.min_rating ? Number(q.min_rating) : undefined,
+      max_eta_minutes: q.max_eta_minutes ? Number(q.max_eta_minutes) : undefined,
+      open_only: q.open_only === 'true',
+      limit: q.limit ? Number(q.limit) : 20,
+    });
+    res.json({ restaurants });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/restaurants/:id/menu', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const menu = getMenu(req.user!, String(req.params.id), {
+      respect_profile: req.query.respect_profile !== 'false',
+    });
+    res.json(menu);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/cart', requireAuth, (req: AuthenticatedRequest, res) => {
+  res.json({ cart: viewCart(req.user!) });
+});
+
+app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const { dish_id, quantity, replace_restaurant } = req.body || {};
+    const cart = addToCart(req.user!, String(dish_id || ''), Number(quantity ?? 1), {
+      replace_restaurant: Boolean(replace_restaurant),
+    });
+    res.json({ cart });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.patch('/api/cart/items/:dishId', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const cart = updateCartItemQuantity(req.user!, String(req.params.dishId), Number(req.body?.quantity ?? 0));
+    res.json({ cart });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.delete('/api/cart', requireAuth, (req: AuthenticatedRequest, res) => {
+  clearCart(req.user!.id);
+  res.json({ cart: viewCart(req.user!) });
+});
+
+app.post('/api/orders/preview', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const preview = previewOrder(req.user!, req.body?.delivery_address);
+    res.json(preview);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const { confirmation_id, high_value_confirmed } = req.body || {};
+    const order = placeOrder(req.user!, String(confirmation_id || ''), {
+      high_value_confirmed: Boolean(high_value_confirmed),
+    });
+    res.status(201).json({ order });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
+  res.json({ orders: listOrders(req.user!) });
+});
+
+app.get('/api/orders/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ order: trackOrder(req.user!, String(req.params.id)) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/orders/:id/cancel', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ order: cancelOrder(req.user!, String(req.params.id)) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// G3: Live Order Tracking SSE Stream
+app.get('/api/orders/:id/stream', requireAuth, (req: AuthenticatedRequest, res) => {
+  const orderId = String(req.params.id);
+  try {
+    const initial = trackOrder(req.user!, orderId);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    res.write(`event: order\ndata: ${JSON.stringify(initial)}\n\n`);
+
+    const onUpdate = (updated: unknown) => {
+      res.write(`event: order\ndata: ${JSON.stringify(updated)}\n\n`);
+    };
+
+    orderEvents.on(`order:${orderId}`, onUpdate);
+    req.on('close', () => {
+      orderEvents.off(`order:${orderId}`, onUpdate);
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// ==========================================
+// GENIE AGENT CHAT (M4 + G1 SSE Trace)
+// ==========================================
+app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const message = String(req.body?.message || '').trim();
+  if (!message) {
+    res.status(400).json({ error: 'message is required' });
+    return;
+  }
+
+  const wantsStream = req.headers.accept?.includes('text/event-stream') || req.body?.stream === true;
+  if (!wantsStream) {
+    try {
+      const result = await runGenieAgent(req.user!, message);
+      res.json({
+        ...result,
+        cart: viewCart(req.user!),
+      });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const sendEvent = (event: string, data: unknown) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    const result = await runGenieAgent(req.user!, message, {
+      onToolStart: (tool, input) => sendEvent('tool_start', { tool, input }),
+      onToolEnd: (ev) => sendEvent('tool_end', ev),
+      onDelta: (text) => sendEvent('delta', { text }),
+      onPreview: (p) => sendEvent('preview', p),
+      onOrder: (o) => sendEvent('order', o),
+    });
+    sendEvent('done', {
+      ...result,
+      cart: viewCart(req.user!),
+    });
+  } catch (err) {
+    sendEvent('error', { error: err instanceof Error ? err.message : 'Agent error' });
+  } finally {
+    res.end();
+  }
+});
+
+app.post('/api/chat/reset', requireAuth, (req: AuthenticatedRequest, res) => {
+  resetAgentState(req.user!.id);
+  res.json({ ok: true });
+});
+
+// ==========================================
+// BONUS: GROUP ORDERS
+// ==========================================
+app.post('/api/group-orders', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const group = createGroupOrder(req.user!, req.body?.title, req.body?.restaurant_id);
+    res.status(201).json({ group });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/group-orders/:code', (req, res) => {
+  try {
+    res.json({ group: getGroupOrder(String(req.params.code)) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/group-orders/:code/items', (req, res) => {
+  try {
+    const { participant_name, dish_id, quantity } = req.body || {};
+    const group = addGroupOrderItem(
+      String(req.params.code),
+      String(participant_name || 'Guest'),
+      String(dish_id || ''),
+      Number(quantity ?? 1)
+    );
+    res.json({ group });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+function handleApiError(res: express.Response, err: unknown): void {
+  if (err instanceof CommerceError) {
+    res.status(err.status).json({ error: err.message, code: err.code, details: err.details || null });
+    return;
+  }
+  res.status(500).json({ error: err instanceof Error ? err.message : 'Internal server error' });
+}
+
+// Serve built React frontend in production
+const publicDir = path.join(PROJECT_ROOT, 'dist', 'public');
+if (fs.existsSync(publicDir)) {
+  app.use(express.static(publicDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api') || req.path.startsWith('/mcp')) return next();
+    res.sendFile(path.join(publicDir, 'index.html'));
+  });
+}
+
+const PORT = Number(process.env.PORT) || 3000;
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Twiggy Genie server running at http://localhost:${PORT}`);
+  console.log(`  MCP endpoint (Streamable HTTP): http://localhost:${PORT}/mcp`);
+  console.log(`  Eval token endpoint:            POST http://localhost:${PORT}/api/eval/token`);
+});
