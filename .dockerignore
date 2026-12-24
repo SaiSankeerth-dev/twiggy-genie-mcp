@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.github
+.env
+.env.*
+!.env.example
+data/*.db
+data/*.db-shm
+data/*.db-wal
+eval-results.json
+*.log
+.DS_Store
+Thumbs.db
+Microsoft
