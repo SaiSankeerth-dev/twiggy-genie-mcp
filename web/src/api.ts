@@ -72,10 +72,18 @@ export const api = {
     }),
   clearCart: () => request<{ cart: CartSummary }>('/api/cart', { method: 'DELETE' }),
   previewOrder: () => request<OrderPreview>('/api/orders/preview', { method: 'POST', body: '{}' }),
-  placeOrder: (confirmation_id: string, high_value_confirmed?: boolean) =>
+  confirmHighValue: (confirmation_id: string, confirmed_total: number) =>
+    request<{ ok: true; confirmation_id: string; approved_total: number; approved_at: string }>(
+      '/api/orders/confirm-high-value',
+      {
+        method: 'POST',
+        body: JSON.stringify({ confirmation_id, confirmed_total }),
+      }
+    ),
+  placeOrder: (confirmation_id: string, high_value_confirmed?: boolean, confirmed_total?: number) =>
     request<{ order: OrderRecord }>('/api/orders', {
       method: 'POST',
-      body: JSON.stringify({ confirmation_id, high_value_confirmed }),
+      body: JSON.stringify({ confirmation_id, high_value_confirmed, confirmed_total }),
     }),
   listOrders: () => request<{ orders: OrderRecord[] }>('/api/orders'),
   cancelOrder: (orderId: string) =>
@@ -177,4 +185,65 @@ export async function streamChat(
       }
     }
   }
+}
+
+export function streamOrderUpdates(
+  orderId: string,
+  onOrder: (order: OrderRecord) => void,
+  onDone?: () => void
+): AbortController {
+  const controller = new AbortController();
+  const token = getStoredToken();
+  if (!token) {
+    onDone?.();
+    return controller;
+  }
+
+  (async () => {
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/stream`, {
+        headers: {
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) return;
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+        for (const part of parts) {
+          const dataLine = part
+            .split('\n')
+            .filter((l) => l.startsWith('data:'))
+            .map((l) => l.slice(5).trim())
+            .join('');
+          if (!dataLine) continue;
+          try {
+            const updated = JSON.parse(dataLine) as OrderRecord;
+            onOrder(updated);
+            if (updated.status === 'DELIVERED' || updated.status === 'CANCELLED') {
+              controller.abort();
+              return;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // aborted or network closed
+    } finally {
+      onDone?.();
+    }
+  })();
+
+  return controller;
 }

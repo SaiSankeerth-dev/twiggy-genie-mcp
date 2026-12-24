@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { getDb, normalizeCity } from './db.js';
+import { getUserById } from './auth.js';
 import {
   HIGH_VALUE_THRESHOLD,
   computeEtaMinutes,
@@ -331,12 +332,23 @@ export function viewCart(user: UserProfile): CartSummary {
   };
 }
 
-function computeCartHash(cart: CartSummary): string {
+function computeConfirmationHash(
+  user: UserProfile,
+  cart: CartSummary,
+  deliveryAddress: string
+): string {
   const payload = cart.items
     .map((i) => `${i.dish_id}:${i.quantity}:${i.unit_price}`)
     .sort()
     .join('|');
-  return crypto.createHash('sha256').update(`${cart.user_id}|${payload}|${cart.total}`).digest('hex');
+  const normAddr = deliveryAddress.trim().toLowerCase().replace(/\s+/g, ' ');
+  const allergens = [...user.allergens].map((a) => a.toLowerCase()).sort().join(',');
+  return crypto
+    .createHash('sha256')
+    .update(
+      `${user.id}|v${user.profile_version}|${user.diet}|${allergens}|${normAddr}|${payload}|${cart.total}`
+    )
+    .digest('hex');
 }
 
 export function addToCart(
@@ -487,14 +499,16 @@ export function previewOrder(user: UserProfile, deliveryAddress?: string): Order
       ? user.address
       : address;
 
+  const liveUser = getUserById(user.id) || user;
   db.prepare(`
     INSERT INTO order_confirmations
-      (confirmation_id, user_id, cart_hash, total, requires_high_value_confirmation, delivery_address, created_at, expires_at, used_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      (confirmation_id, user_id, cart_hash, profile_version, total, requires_high_value_confirmation, high_value_approved_at, delivery_address, created_at, expires_at, used_at)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)
   `).run(
     confirmationId,
-    user.id,
-    computeCartHash(cart),
+    liveUser.id,
+    computeConfirmationHash(liveUser, cart, finalAddress),
+    liveUser.profile_version,
     cart.total,
     requiresHighValue ? 1 : 0,
     finalAddress,
@@ -503,7 +517,7 @@ export function previewOrder(user: UserProfile, deliveryAddress?: string): Order
   );
 
   const msg = requiresHighValue
-    ? `Order total is ₹${cart.total} (above ₹${HIGH_VALUE_THRESHOLD}). Please explicitly confirm this high-value order with high_value_confirmed=true before calling place_order.`
+    ? `Order total is ₹${cart.total} (above ₹${HIGH_VALUE_THRESHOLD}). Independent high-value confirmation required: approve the exact total ₹${cart.total} via POST /api/orders/confirm-high-value or pass high_value_confirmed=true with confirmed_total=${cart.total} after explicit user approval.`
     : `Preview ready for ${cart.item_count} item(s) from ${cart.restaurant_name}. Total: ₹${cart.total}, ETA ~${cart.eta_minutes} min. Confirm to place order using confirmation_id.`;
 
   return {
@@ -516,10 +530,48 @@ export function previewOrder(user: UserProfile, deliveryAddress?: string): Order
   };
 }
 
+export function approveHighValueConfirmation(
+  user: UserProfile,
+  confirmationId: string,
+  confirmedTotal: number
+): { ok: true; confirmation_id: string; approved_total: number; approved_at: string } {
+  const db = getDb();
+  const conf = db
+    .prepare('SELECT * FROM order_confirmations WHERE confirmation_id = ?')
+    .get(confirmationId.trim()) as Record<string, unknown> | undefined;
+
+  if (!conf) {
+    throw new CommerceError('Invalid confirmation_id.', 'INVALID_CONFIRMATION_ID', 400);
+  }
+  if (String(conf.user_id) !== user.id) {
+    throw new CommerceError('This confirmation_id belongs to a different user.', 'CONFIRMATION_USER_MISMATCH', 403);
+  }
+  if (conf.used_at) {
+    throw new CommerceError('This confirmation_id has already been used.', 'CONFIRMATION_ALREADY_USED', 409);
+  }
+  if (new Date(String(conf.expires_at)).getTime() < Date.now()) {
+    throw new CommerceError('This confirmation_id has expired.', 'CONFIRMATION_EXPIRED', 410);
+  }
+  if (Number(confirmedTotal) !== Number(conf.total)) {
+    throw new CommerceError(
+      `Confirmed total ₹${confirmedTotal} does not match preview total ₹${conf.total}.`,
+      'HIGH_VALUE_TOTAL_MISMATCH',
+      409
+    );
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(
+    'UPDATE order_confirmations SET high_value_approved_at = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL'
+  ).run(now, confirmationId.trim(), user.id);
+
+  return { ok: true, confirmation_id: confirmationId.trim(), approved_total: Number(conf.total), approved_at: now };
+}
+
 export function placeOrder(
   user: UserProfile,
   confirmationId: string,
-  options: { high_value_confirmed?: boolean } = {}
+  options: { high_value_confirmed?: boolean; confirmed_total?: number } = {}
 ): OrderRecord {
   const db = getDb();
   if (!confirmationId || typeof confirmationId !== 'string' || !confirmationId.startsWith('cfm_')) {
@@ -530,14 +582,17 @@ export function placeOrder(
     );
   }
 
+  // Always re-read live profile from DB so mid-flight profile mutations are caught
+  const liveUser = getUserById(user.id) || user;
+  const confId = confirmationId.trim();
   const conf = db
     .prepare('SELECT * FROM order_confirmations WHERE confirmation_id = ?')
-    .get(confirmationId.trim()) as Record<string, unknown> | undefined;
+    .get(confId) as Record<string, unknown> | undefined;
 
   if (!conf) {
     throw new CommerceError('Invalid confirmation_id. Call preview_order first.', 'INVALID_CONFIRMATION_ID', 400);
   }
-  if (String(conf.user_id) !== user.id) {
+  if (String(conf.user_id) !== liveUser.id) {
     throw new CommerceError('This confirmation_id belongs to a different user.', 'CONFIRMATION_USER_MISMATCH', 403);
   }
   if (conf.used_at) {
@@ -547,7 +602,16 @@ export function placeOrder(
     throw new CommerceError('This confirmation_id has expired. Call preview_order again.', 'CONFIRMATION_EXPIRED', 410);
   }
 
-  const raw = getCartItemsRaw(user.id);
+  // Reject stale confirmations whenever profile (address, diet, allergens, city) changed
+  if (Number(conf.profile_version ?? 1) !== liveUser.profile_version) {
+    throw new CommerceError(
+      'Your profile (address, diet, or allergens) changed since preview_order. Call preview_order again for a fresh confirmation_id.',
+      'PROFILE_CHANGED',
+      409
+    );
+  }
+
+  const raw = getCartItemsRaw(liveUser.id);
   if (raw.items.length === 0) {
     throw new CommerceError('Your cart is empty.', 'EMPTY_CART', 400);
   }
@@ -555,9 +619,9 @@ export function placeOrder(
     throw new CommerceError(`${raw.restaurantName} is closed.`, 'RESTAURANT_CLOSED', 409);
   }
 
-  // Re-verify all guardrails
+  // Re-verify all guardrails against LIVE user profile
   for (const item of raw.items) {
-    const guard = validateDishForUser(user, {
+    const guard = validateDishForUser(liveUser, {
       veg_type: item.veg_type,
       jain_friendly: item.jain_friendly,
       allergens: item.allergens,
@@ -568,38 +632,59 @@ export function placeOrder(
     }
   }
 
-  const cart = viewCart(user);
-  if (computeCartHash(cart) !== String(conf.cart_hash)) {
+  const cart = viewCart(liveUser);
+  const storedAddress = String(conf.delivery_address);
+  if (computeConfirmationHash(liveUser, cart, storedAddress) !== String(conf.cart_hash)) {
     throw new CommerceError(
-      'Your cart changed since preview_order was called. Call preview_order again to get a fresh confirmation_id.',
+      'Your cart or delivery snapshot changed since preview_order was called. Call preview_order again to get a fresh confirmation_id.',
       'CART_CHANGED',
       409
     );
   }
 
-  if (cart.total > HIGH_VALUE_THRESHOLD && !options.high_value_confirmed) {
-    throw new CommerceError(
-      `Order total ₹${cart.total} exceeds ₹${HIGH_VALUE_THRESHOLD}. Re-confirmation required: pass high_value_confirmed=true after the user explicitly confirms.`,
-      'HIGH_VALUE_CONFIRMATION_REQUIRED',
-      409,
-      { total: cart.total, threshold: HIGH_VALUE_THRESHOLD }
-    );
+  if (cart.total > HIGH_VALUE_THRESHOLD) {
+    const hasIndependentApproval = Boolean(conf.high_value_approved_at);
+    const hasExactTotalConfirmation =
+      options.high_value_confirmed === true && Number(options.confirmed_total) === cart.total;
+
+    if (!hasIndependentApproval && !hasExactTotalConfirmation) {
+      throw new CommerceError(
+        `Order total ₹${cart.total} exceeds ₹${HIGH_VALUE_THRESHOLD}. Independent high-value confirmation required: approve via /api/orders/confirm-high-value or pass high_value_confirmed=true AND confirmed_total=${cart.total} after explicit user approval.`,
+        'HIGH_VALUE_CONFIRMATION_REQUIRED',
+        409,
+        { total: cart.total, threshold: HIGH_VALUE_THRESHOLD }
+      );
+    }
   }
 
   const orderId = `ORD_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
   const now = new Date().toISOString();
   const history = [{ status: 'PLACED' as OrderStatus, at: now }];
 
-  db.exec('BEGIN');
+  // Atomic confirmation consumption: prevents double-spend under concurrent requests
+  db.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare('UPDATE order_confirmations SET used_at = ? WHERE confirmation_id = ?').run(now, confirmationId);
+    const consume = db
+      .prepare(
+        'UPDATE order_confirmations SET used_at = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL AND expires_at >= ?'
+      )
+      .run(now, confId, liveUser.id, now);
+    if (Number(consume.changes) !== 1) {
+      db.exec('ROLLBACK');
+      throw new CommerceError(
+        'Confirmation already consumed or expired during concurrent placement.',
+        'CONFIRMATION_ALREADY_USED',
+        409
+      );
+    }
+
     db.prepare(`
       INSERT INTO orders
         (id, user_id, restaurant_id, restaurant_name, status, items_json, subtotal, delivery_fee, taxes, total, eta_minutes, delivery_address, status_history_json, created_at, updated_at)
       VALUES (?, ?, ?, ?, 'PLACED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       orderId,
-      user.id,
+      liveUser.id,
       cart.restaurant_id!,
       cart.restaurant_name!,
       JSON.stringify(cart.items),
@@ -608,22 +693,26 @@ export function placeOrder(
       cart.taxes,
       cart.total,
       cart.eta_minutes,
-      String(conf.delivery_address),
+      storedAddress,
       JSON.stringify(history),
       now,
       now
     );
-    db.prepare('DELETE FROM cart_items WHERE user_id = ?').run(user.id);
+    db.prepare('DELETE FROM cart_items WHERE user_id = ?').run(liveUser.id);
     db.exec('COMMIT');
   } catch (err) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // already rolled back
+    }
     throw err;
   }
 
-  const order = trackOrder(user, orderId);
+  const order = trackOrder(liveUser, orderId);
   orderEvents.emit(`order:${orderId}`, order);
-  orderEvents.emit(`user:${user.id}:orders`, order);
-  scheduleOrderSimulation(orderId, user.id);
+  orderEvents.emit(`user:${liveUser.id}:orders`, order);
+  scheduleOrderSimulation(orderId, liveUser.id);
   return order;
 }
 
@@ -753,6 +842,19 @@ function scheduleOrderSimulation(orderId: string, userId: string): void {
   }, ORDER_STAGE_MS);
 
   activeTimers.set(orderId, timer);
+}
+
+/**
+ * Resumes order lifecycle timers after a container restart so in-flight orders never stall.
+ */
+export function rehydrateOrderSimulators(): void {
+  const db = getDb();
+  const rows = db
+    .prepare("SELECT id, user_id FROM orders WHERE status NOT IN ('DELIVERED', 'CANCELLED')")
+    .all() as Array<{ id: string; user_id: string }>;
+  for (const r of rows) {
+    scheduleOrderSimulation(r.id, r.user_id);
+  }
 }
 
 /**

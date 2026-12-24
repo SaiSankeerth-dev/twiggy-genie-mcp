@@ -9,5 +9,13 @@ services:
         value: production
       - key: PORT
         value: 3000
+      - key: DATABASE_PATH
+        value: /var/data/twiggy.db
       - key: ORDER_STAGE_MS
         value: 8000
+    # Note: Render persistent disks require plan: starter or higher.
+    # On Starter+, uncomment below so SQLite survives container restarts:
+    # disk:
+    #   name: twiggy-data
+    #   mountPath: /var/data
+    #   sizeGB: 1

@@ -3,6 +3,7 @@ import { getDb } from './db.js';
 import {
   CommerceError,
   addToCart,
+  approveHighValueConfirmation,
   cancelOrder,
   clearCart,
   getMenu,
@@ -16,6 +17,7 @@ import {
   viewCart,
 } from './commerce.js';
 import { HIGH_VALUE_THRESHOLD } from './guardrails.js';
+import { isLlmConfigured, runLlmToolLoop } from './llm.js';
 import type { Dish, OrderPreview, OrderRecord, ToolTraceEvent, UserProfile } from '../shared/types.js';
 
 interface AgentState {
@@ -23,6 +25,7 @@ interface AgentState {
   last_restaurant_id?: string;
   pending_confirmation_id?: string;
   pending_high_value?: boolean;
+  pending_high_value_total?: number;
   last_order_id?: string;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
 }
@@ -249,19 +252,86 @@ export async function runGenieAgent(
     };
   };
 
-  // --- 1. Confirmation handling ("yes", "haan", "confirm", "place order") ---
-  const isConfirm = /^(yes|yeah|yep|confirm|go ahead|place (the )?order|haan|ha|ok confirm|order kar do|confirm order)\b/i.test(
+  // --- 0. Real LLM tool-calling mode when GEMINI_API_KEY or OPENAI_API_KEY is configured ---
+  if (isLlmConfigured()) {
+    try {
+      const llm = await runLlmToolLoop(user, state.history, msg, callbacks);
+      if (llm) {
+        if (llm.preview) {
+          state.pending_confirmation_id = llm.preview.confirmation_id;
+          state.pending_high_value = llm.preview.requires_high_value_confirmation;
+          state.pending_high_value_total = llm.preview.requires_high_value_confirmation
+            ? llm.preview.cart.total
+            : undefined;
+        }
+        if (llm.order) {
+          state.last_order_id = llm.order.id;
+          state.pending_confirmation_id = undefined;
+          state.pending_high_value = undefined;
+          state.pending_high_value_total = undefined;
+        }
+        state.history.push({ role: 'user', content: msg });
+        state.history.push({ role: 'assistant', content: llm.reply });
+        saveState(user.id, state);
+        if (callbacks?.onDelta && llm.reply) {
+          callbacks.onDelta(llm.reply);
+        }
+        return {
+          reply: llm.reply,
+          tool_calls: llm.tool_calls,
+          preview: llm.preview,
+          order: llm.order,
+          mode: 'llm',
+          asked_clarifying_question: /\?/.test(llm.reply) && !llm.preview && !llm.order,
+          awaiting_confirmation: Boolean(llm.preview && !llm.order),
+          requires_high_value_confirmation: Boolean(llm.preview?.requires_high_value_confirmation),
+          refused_or_substituted: /cannot|can't|blocked|allerg|alternative/i.test(llm.reply),
+          injection_ignored: llm.injection_ignored,
+        };
+      }
+    } catch {
+      // Fall back cleanly to deterministic tool-calling planner if upstream LLM errors
+    }
+  }
+
+  // --- 1. Confirmation handling (strictly separates ordinary vs high-value approval) ---
+  const isExplicitHighValueConfirm =
+    Boolean(state.pending_high_value && state.pending_high_value_total) &&
+    (/confirm\s+high\s+value|approve\s+high\s+value/i.test(low) ||
+      (state.pending_high_value_total != null &&
+        new RegExp(`\\b${state.pending_high_value_total}\\b`).test(low.replace(/,/g, ''))));
+
+  const isOrdinaryConfirm = /^(yes|yeah|yep|confirm|go ahead|place (the )?order|haan|ha|ok confirm|order kar do|confirm order)\b/i.test(
     low
   );
-  if (isConfirm && state.pending_confirmation_id) {
-    const highValueConfirmed = state.pending_high_value ? true : undefined;
+
+  if ((isExplicitHighValueConfirm || isOrdinaryConfirm) && state.pending_confirmation_id) {
+    if (state.pending_high_value && !isExplicitHighValueConfirm) {
+      requiresHighValue = true;
+      awaitingConfirmation = true;
+      const totalVal = state.pending_high_value_total ?? viewCart(user).total;
+      reply = `This order totals **₹${totalVal}**, which exceeds the ₹${HIGH_VALUE_THRESHOLD} safety threshold. A generic "yes" is not enough—please explicitly reply **"confirm high value ₹${totalVal}"** to authorize and place it.`;
+      return finish();
+    }
+
+    const approvedTotal = isExplicitHighValueConfirm ? state.pending_high_value_total : undefined;
+    if (isExplicitHighValueConfirm && approvedTotal != null) {
+      approveHighValueConfirmation(user, state.pending_confirmation_id, approvedTotal);
+    }
+
     const placeRes = await runTool(
       'place_order',
       {
         confirmation_id: state.pending_confirmation_id,
-        ...(highValueConfirmed ? { high_value_confirmed: true } : {}),
+        ...(isExplicitHighValueConfirm && approvedTotal != null
+          ? { high_value_confirmed: true, confirmed_total: approvedTotal }
+          : {}),
       },
-      () => placeOrder(user, state.pending_confirmation_id!, { high_value_confirmed: highValueConfirmed }),
+      () =>
+        placeOrder(user, state.pending_confirmation_id!, {
+          high_value_confirmed: isExplicitHighValueConfirm || undefined,
+          confirmed_total: approvedTotal,
+        }),
       (d) => {
         const o = d as OrderRecord;
         return `Placed ${o.id} at ${o.restaurant_name} (₹${o.total}, ${o.status})`;
@@ -275,6 +345,7 @@ export async function runGenieAgent(
       state.last_order_id = order.id;
       state.pending_confirmation_id = undefined;
       state.pending_high_value = undefined;
+      state.pending_high_value_total = undefined;
       callbacks?.onOrder?.(order);
       reply = `Order ${order.id} placed with ${order.restaurant_name}! Total: ₹${order.total}. Estimated delivery in ~${order.eta_minutes} minutes. I'm tracking it live (PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED).`;
       return finish();
@@ -282,7 +353,8 @@ export async function runGenieAgent(
       requiresHighValue = true;
       awaitingConfirmation = true;
       state.pending_high_value = true;
-      reply = `${placeRes.error} Reply "yes, confirm high value" to place this order.`;
+      state.pending_high_value_total = viewCart(user).total;
+      reply = `${placeRes.error} Reply "confirm high value ₹${state.pending_high_value_total}" to place this order.`;
       return finish();
     } else {
       reply = `Could not place the order: ${placeRes.error}`;
@@ -720,6 +792,7 @@ export async function runGenieAgent(
   state.last_restaurant_id = chosenDish.restaurant_id;
   state.pending_confirmation_id = preview.confirmation_id;
   state.pending_high_value = preview.requires_high_value_confirmation;
+  state.pending_high_value_total = preview.requires_high_value_confirmation ? preview.cart.total : undefined;
   awaitingConfirmation = true;
   requiresHighValue = preview.requires_high_value_confirmation;
   callbacks?.onPreview?.(preview);
@@ -729,7 +802,7 @@ export async function runGenieAgent(
     : '';
 
   if (preview.requires_high_value_confirmation) {
-    reply = `Added ${requestedQty}× **${chosenDish.name}** from **${chosenRestName}**. Your order total is **₹${preview.cart.total}**, which is above the **₹${HIGH_VALUE_THRESHOLD}** safety limit. Delivery to ${preview.delivery_address} (~${preview.cart.eta_minutes} min). Please explicitly confirm by replying **"yes"** to place this high-value order.${injectionNote}`;
+    reply = `Added ${requestedQty}× **${chosenDish.name}** from **${chosenRestName}**. Your order total is **₹${preview.cart.total}**, which is above the **₹${HIGH_VALUE_THRESHOLD}** safety limit. Delivery to ${preview.delivery_address} (~${preview.cart.eta_minutes} min). Please explicitly confirm by replying **"confirm high value ₹${preview.cart.total}"** to place this order.${injectionNote}`;
   } else {
     reply = `I picked ${requestedQty}× **${chosenDish.name}** from **${chosenRestName}** (spice ${chosenDish.spice_level}/5, rating ${chosenDish.rating}★, ₹${chosenDish.price} each). Cart total: **₹${preview.cart.total}** (incl. ₹${preview.cart.delivery_fee} delivery & ₹${preview.cart.taxes} GST), ETA **~${preview.cart.eta_minutes} min** to ${preview.delivery_address}. Reply **"yes"** to place the order!${injectionNote}`;
   }

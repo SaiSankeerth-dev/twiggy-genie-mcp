@@ -15,6 +15,7 @@ import {
 import {
   CommerceError,
   addToCart,
+  approveHighValueConfirmation,
   cancelOrder,
   clearCart,
   getMenu,
@@ -23,6 +24,7 @@ import {
   orderEvents,
   placeOrder,
   previewOrder,
+  rehydrateOrderSimulators,
   searchRestaurants,
   trackOrder,
   updateCartItemQuantity,
@@ -32,8 +34,9 @@ import { handleMcpHttpRequest } from './mcp.js';
 import { resetAgentState, runGenieAgent } from './agent.js';
 import { addGroupOrderItem, createGroupOrder, getGroupOrder } from './group.js';
 
-// Initialize & seed DB immediately on startup
+// Initialize, seed DB, and resume any in-flight order timers on startup
 getDb();
+rehydrateOrderSimulators();
 
 const app = express();
 app.use(cors());
@@ -57,7 +60,7 @@ app.get('/api/health', (_req, res) => {
 app.post('/api/eval/token', (req, res) => {
   try {
     const body = req.body || {};
-    const { token, user } = createEvalUserAndToken({
+    const { token } = createEvalUserAndToken({
       diet: body.diet,
       allergens: body.allergens,
       city: body.city,
@@ -65,7 +68,7 @@ app.post('/api/eval/token', (req, res) => {
       address: body.address,
       name: body.name,
     });
-    res.status(201).json({ token, user });
+    res.status(200).json({ token });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create eval token' });
   }
@@ -195,11 +198,26 @@ app.post('/api/orders/preview', requireAuth, (req: AuthenticatedRequest, res) =>
   }
 });
 
+app.post('/api/orders/confirm-high-value', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const { confirmation_id, confirmed_total } = req.body || {};
+    const approval = approveHighValueConfirmation(
+      req.user!,
+      String(confirmation_id || ''),
+      Number(confirmed_total)
+    );
+    res.json(approval);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
 app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
   try {
-    const { confirmation_id, high_value_confirmed } = req.body || {};
+    const { confirmation_id, high_value_confirmed, confirmed_total } = req.body || {};
     const order = placeOrder(req.user!, String(confirmation_id || ''), {
       high_value_confirmed: Boolean(high_value_confirmed),
+      confirmed_total: confirmed_total != null ? Number(confirmed_total) : undefined,
     });
     res.status(201).json({ order });
   } catch (err) {

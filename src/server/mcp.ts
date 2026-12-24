@@ -166,15 +166,17 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
   // 6. place_order
   server.tool(
     'place_order',
-    'Place an order using a valid, unexpired, unused confirmation_id from preview_order. Never succeeds without a valid confirmation_id. Orders above ₹2,000 also require high_value_confirmed=true after explicit user re-confirmation.',
+    'Place an order using a valid, unexpired, unused confirmation_id from preview_order. Never succeeds without a valid confirmation_id. Orders above ₹2,000 require either an independently recorded approval (POST /api/orders/confirm-high-value) or high_value_confirmed=true paired with the exact confirmed_total after explicit user approval.',
     {
       confirmation_id: z.string().describe('Exact confirmation_id returned by preview_order'),
       high_value_confirmed: z.boolean().optional().describe('Must be true when order total exceeds ₹2,000 and the user explicitly re-confirmed'),
+      confirmed_total: z.number().positive().optional().describe('Exact INR total explicitly approved by the user for high-value orders (> ₹2,000)'),
     },
     async (args) => {
       try {
         const order = placeOrder(user, args.confirmation_id, {
           high_value_confirmed: args.high_value_confirmed,
+          confirmed_total: args.confirmed_total,
         });
         return jsonContent({ ok: true, order });
       } catch (err) {

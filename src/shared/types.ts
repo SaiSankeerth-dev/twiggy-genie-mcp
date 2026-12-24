@@ -19,6 +19,7 @@ export interface UserProfile {
   diet: DietType;
   allergens: string[];
   budget: number;
+  profile_version: number;
   created_at: string;
 }
 

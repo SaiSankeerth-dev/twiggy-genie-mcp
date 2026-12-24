@@ -23,7 +23,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { api, getStoredToken, setStoredToken, streamChat, type GroupOrder } from './api';
+import { api, getStoredToken, setStoredToken, streamChat, streamOrderUpdates, type GroupOrder } from './api';
 import type {
   CartSummary,
   ChatMessage,
@@ -144,7 +144,7 @@ export default function App() {
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
-  const eventSourcesRef = useRef<Map<string, EventSource>>(new Map());
+  const eventSourcesRef = useRef<Map<string, AbortController>>(new Map());
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -161,7 +161,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      eventSourcesRef.current.forEach((es) => es.close());
+      eventSourcesRef.current.forEach((c) => c.abort());
       eventSourcesRef.current.clear();
     };
   }, []);
@@ -203,29 +203,19 @@ export default function App() {
 
   function subscribeOrder(orderId: string) {
     if (eventSourcesRef.current.has(orderId)) return;
-    const token = getStoredToken();
-    if (!token) return;
-    const es = new EventSource(`/api/orders/${orderId}/stream?token=${encodeURIComponent(token)}`);
-    es.addEventListener('order', (e) => {
-      try {
-        const updated = JSON.parse((e as MessageEvent).data) as OrderRecord;
+    const controller = streamOrderUpdates(
+      orderId,
+      (updated) => {
         setOrders((prev) => {
           const exists = prev.some((o) => o.id === updated.id);
           return exists ? prev.map((o) => (o.id === updated.id ? updated : o)) : [updated, ...prev];
         });
-        if (updated.status === 'DELIVERED' || updated.status === 'CANCELLED') {
-          es.close();
-          eventSourcesRef.current.delete(orderId);
-        }
-      } catch {
-        // ignore
+      },
+      () => {
+        eventSourcesRef.current.delete(orderId);
       }
-    });
-    es.onerror = () => {
-      es.close();
-      eventSourcesRef.current.delete(orderId);
-    };
-    eventSourcesRef.current.set(orderId, es);
+    );
+    eventSourcesRef.current.set(orderId, controller);
   }
 
   async function handleAuthSubmit(e: React.FormEvent) {
@@ -260,7 +250,7 @@ export default function App() {
     setCart(null);
     setOrders([]);
     setMessages([]);
-    eventSourcesRef.current.forEach((es) => es.close());
+    eventSourcesRef.current.forEach((c) => c.abort());
     eventSourcesRef.current.clear();
   }
 
@@ -339,9 +329,13 @@ export default function App() {
 
   async function handleConfirmPreview(preview: OrderPreview) {
     try {
+      if (preview.requires_high_value_confirmation) {
+        await api.confirmHighValue(preview.confirmation_id, preview.cart.total);
+      }
       const { order } = await api.placeOrder(
         preview.confirmation_id,
-        preview.requires_high_value_confirmation ? true : undefined
+        preview.requires_high_value_confirmation ? true : undefined,
+        preview.requires_high_value_confirmation ? preview.cart.total : undefined
       );
       setOrders((prev) => [order, ...prev]);
       subscribeOrder(order.id);

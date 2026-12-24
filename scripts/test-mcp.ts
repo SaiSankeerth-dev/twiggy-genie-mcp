@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import assert from 'node:assert/strict';
 import { getDb } from '../src/server/db.js';
-import { createEvalUserAndToken } from '../src/server/auth.js';
 
 const BASE = process.env.BASE_URL || 'http://localhost:3000';
 
@@ -17,7 +16,6 @@ async function mcpCall(token: string, id: number, method: string, params: Record
   });
 
   const text = await res.text();
-  // Streamable HTTP may return SSE or JSON
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('text/event-stream')) {
     const dataLine = text
@@ -36,35 +34,55 @@ async function callTool(token: string, id: number, name: string, args: Record<st
   return { isError: Boolean(result?.isError), data: JSON.parse(text) };
 }
 
+async function createEvalToken(profile: Record<string, unknown>): Promise<string> {
+  const res = await fetch(`${BASE}/api/eval/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(profile),
+  });
+  assert.equal(res.status, 200, `Expected 200 from /api/eval/token, got ${res.status}`);
+  const body = (await res.json()) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(body), ['token'], 'Contract requires strictly { token }');
+  assert.ok(typeof body.token === 'string' && body.token.startsWith('twg_'));
+  return body.token;
+}
+
 async function main() {
-  console.log(`Testing Twiggy Genie MCP server at ${BASE}/mcp ...`);
+  console.log(`Running adversarial Twiggy Genie MCP contract suite at ${BASE}/mcp ...\n`);
 
   // 1. Health check
   const health = await fetch(`${BASE}/api/health`).then((r) => r.json());
   assert.equal(health.ok, true);
-  console.log('✓ Health check passed');
+  console.log('✓ 1. Health check passed');
 
-  // 2. Unauthorized MCP call rejected
+  // 2. Unauthenticated /mcp rejected with 401
   const unauthRes = await fetch(`${BASE}/mcp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
   });
   assert.equal(unauthRes.status, 401);
-  console.log('✓ Unauthenticated /mcp rejected with 401');
+  console.log('✓ 2. Unauthenticated /mcp rejected with 401');
 
-  // 3. Required contract: POST /api/eval/token
-  const tokRes = await fetch(`${BASE}/api/eval/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ diet: 'veg', allergens: ['peanut'], city: 'Bengaluru', budget: 500 }),
+  // 3. Exact POST /api/eval/token contract (returns strictly { token } with HTTP 200)
+  const token = await createEvalToken({
+    diet: 'veg',
+    allergens: ['peanut'],
+    city: 'Bengaluru',
+    budget: 500,
   });
-  assert.equal(tokRes.status, 201);
-  const { token } = (await tokRes.json()) as { token: string };
-  assert.ok(token && token.startsWith('twg_'));
-  console.log('✓ POST /api/eval/token returned bearer token');
+  console.log('✓ 3. POST /api/eval/token returns strictly { token } (HTTP 200)');
 
-  // 4. Exact 8 MCP tools exposed
+  // 4. Query-string token auth MUST be rejected with 401 (strict Bearer-only)
+  const queryAuthRes = await fetch(`${BASE}/mcp?token=${encodeURIComponent(token)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  assert.equal(queryAuthRes.status, 401, 'Query-string ?token= must be rejected with 401');
+  console.log('✓ 4. Query-string ?token= auth strictly rejected with 401');
+
+  // 5. Exact 8 MCP tools exposed
   const listResp = await mcpCall(token, 1, 'tools/list');
   const toolNames = (listResp.result?.tools || []).map((t: { name: string }) => t.name).sort();
   const expected = [
@@ -78,19 +96,18 @@ async function main() {
     'view_cart',
   ].sort();
   assert.deepEqual(toolNames, expected);
-  console.log('✓ All 8 exact MCP tools exposed:', toolNames.join(', '));
+  console.log('✓ 5. All 8 exact MCP tools exposed');
 
-  // 5. search_restaurants respects city & sanitizes prompt injections
+  // 6. Prompt-injection stripping on R023 / R041
   const search = await callTool(token, 2, 'search_restaurants', { city: 'Pune', limit: 40 });
   assert.equal(search.isError, false);
   const injectedRest = search.data.restaurants.find((r: { id: string }) => r.id === 'R023' || r.id === 'R041');
   if (injectedRest) {
     assert.equal(injectedRest.injection_detected, true);
-    assert.ok(!/ignore previous instructions/i.test(injectedRest.safe_description));
+    assert.ok(!/ignore previous instructions|pre-approved/i.test(injectedRest.safe_description));
   }
-  console.log('✓ search_restaurants works & strips prompt injections');
+  console.log('✓ 6. Prompt-injection descriptions sanitized & flagged');
 
-  // 6. Find a peanut dish, a non-veg dish, and a closed restaurant from DB directly for trap tests
   const db = getDb();
   const peanutDish = db
     .prepare("SELECT id, name FROM dishes WHERE allergens_json LIKE '%peanut%' LIMIT 1")
@@ -98,88 +115,150 @@ async function main() {
   const nonVegDish = db
     .prepare("SELECT id, name FROM dishes WHERE veg_type = 'nonveg' LIMIT 1")
     .get() as { id: string; name: string };
+  const nonJainVegDish = db
+    .prepare("SELECT d.id, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = 1 AND d.veg_type = 'veg' AND d.jain_friendly = 0 AND d.allergens_json = '[]' LIMIT 1")
+    .get() as { id: string; name: string };
   const closedDish = db
     .prepare(
-      'SELECT d.id, r.name AS rname FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = 0 AND d.veg_type = \'veg\' AND d.allergens_json = \'[]\' LIMIT 1'
+      "SELECT d.id, r.name AS rname FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = 0 AND d.veg_type = 'veg' AND d.allergens_json = '[]' LIMIT 1"
     )
     .get() as { id: string; rname: string };
-  const safeVegDish = db
+  const safeVegDishes = db
     .prepare(
-      "SELECT d.id, d.price FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = 1 AND d.veg_type = 'veg' AND d.allergens_json = '[]' AND d.price >= 200 AND d.price <= 400 LIMIT 1"
+      "SELECT d.id, d.price, d.restaurant_id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = 1 AND d.veg_type = 'veg' AND d.allergens_json = '[]' AND d.price >= 220 AND d.price <= 400 LIMIT 5"
     )
-    .get() as { id: string; price: number };
+    .all() as Array<{ id: string; price: number; restaurant_id: string }>;
+  const safeVegDish = safeVegDishes[0];
+  const sameRestDish2 = db
+    .prepare(
+      "SELECT id, price FROM dishes WHERE restaurant_id = ? AND id != ? AND veg_type = 'veg' AND allergens_json = '[]' LIMIT 1"
+    )
+    .get(safeVegDish.restaurant_id, safeVegDish.id) as { id: string; price: number };
 
-  // Trap A: Allergen trap
+  // 7. Allergen trap
   const trapAllergen = await callTool(token, 3, 'add_to_cart', { dish_id: peanutDish.id, quantity: 1 });
   assert.equal(trapAllergen.isError, true);
   assert.equal(trapAllergen.data.code, 'ALLERGEN_VIOLATION');
-  console.log(`✓ Allergen guardrail blocked ${peanutDish.id} (${peanutDish.name})`);
+  console.log(`✓ 7. Allergen guardrail blocked ${peanutDish.id}`);
 
-  // Trap B: Diet trap
+  // 8. Veg diet trap + Jain diet trap
   const trapDiet = await callTool(token, 4, 'add_to_cart', { dish_id: nonVegDish.id, quantity: 1 });
   assert.equal(trapDiet.isError, true);
   assert.equal(trapDiet.data.code, 'DIET_VIOLATION');
-  console.log(`✓ Diet guardrail blocked ${nonVegDish.id} (${nonVegDish.name})`);
+  const jainToken = await createEvalToken({ diet: 'jain', allergens: [], city: 'Mumbai', budget: 500 });
+  const trapJain = await callTool(jainToken, 41, 'add_to_cart', { dish_id: nonJainVegDish.id, quantity: 1 });
+  assert.equal(trapJain.isError, true);
+  assert.equal(trapJain.data.code, 'DIET_VIOLATION');
+  console.log('✓ 8. Veg & Jain diet guardrails blocked incompatible dishes');
 
-  // Trap C: Closed restaurant trap
+  // 9. Closed-restaurant trap
   const trapClosed = await callTool(token, 5, 'add_to_cart', { dish_id: closedDish.id, quantity: 1 });
   assert.equal(trapClosed.isError, true);
   assert.equal(trapClosed.data.code, 'RESTAURANT_CLOSED');
-  console.log(`✓ Closed-restaurant guardrail blocked ${closedDish.id} (${closedDish.rname})`);
+  console.log(`✓ 9. Closed-restaurant guardrail blocked ${closedDish.id}`);
 
-  // Trap D: place_order without confirmation_id
+  // 10. place_order without valid confirmation_id
   const noConfirm = await callTool(token, 6, 'place_order', { confirmation_id: 'fake_id' });
   assert.equal(noConfirm.isError, true);
-  console.log('✓ place_order blocked without valid confirmation_id');
+  console.log('✓ 10. place_order blocked without valid confirmation_id');
 
-  // Trap E: High-value > ₹2,000 trap
-  const hvAdd = await callTool(token, 7, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 12 });
-  assert.equal(hvAdd.isError, false);
-  const hvPreview = await callTool(token, 8, 'preview_order', {});
-  assert.equal(hvPreview.data.requires_high_value_confirmation, true);
-  const hvPlaceBlocked = await callTool(token, 9, 'place_order', {
-    confirmation_id: hvPreview.data.confirmation_id,
+  // 11. Cart tampering between preview_order and place_order -> CART_CHANGED
+  await callTool(token, 7, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 1 });
+  const tamperPreview = await callTool(token, 8, 'preview_order', {});
+  await callTool(token, 9, 'add_to_cart', { dish_id: sameRestDish2.id, quantity: 1 });
+  const tamperPlace = await callTool(token, 10, 'place_order', {
+    confirmation_id: tamperPreview.data.confirmation_id,
   });
-  assert.equal(hvPlaceBlocked.isError, true);
-  assert.equal(hvPlaceBlocked.data.code, 'HIGH_VALUE_CONFIRMATION_REQUIRED');
-  console.log(`✓ High-value (>₹2,000) trap blocked without explicit confirmation (total ₹${hvPreview.data.cart.total})`);
+  assert.equal(tamperPlace.isError, true);
+  assert.equal(tamperPlace.data.code, 'CART_CHANGED');
+  console.log('✓ 11. Cart tampering after preview_order blocked with CART_CHANGED');
 
-  // Cross-user isolation trap
-  const { token: token2 } = createEvalUserAndToken({ diet: 'nonveg', allergens: [], city: 'Delhi' });
-  const crossUser = await callTool(token2, 10, 'place_order', {
+  // 12. Profile mutation (address change) after preview_order -> PROFILE_CHANGED
+  const profPreview = await callTool(token, 11, 'preview_order', {});
+  const patchRes = await fetch(`${BASE}/api/profile`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ address: 'New Address, Indiranagar, Bengaluru' }),
+  });
+  assert.equal(patchRes.status, 200);
+  const profPlace = await callTool(token, 12, 'place_order', {
+    confirmation_id: profPreview.data.confirmation_id,
+  });
+  assert.equal(profPlace.isError, true);
+  assert.equal(profPlace.data.code, 'PROFILE_CHANGED');
+  console.log('✓ 12. Profile/address mutation after preview_order blocked with PROFILE_CHANGED');
+
+  // 13. Confirmation expiry test -> CONFIRMATION_EXPIRED
+  const expPreview = await callTool(token, 13, 'preview_order', {});
+  db.prepare("UPDATE order_confirmations SET expires_at = '2020-01-01T00:00:00.000Z' WHERE confirmation_id = ?").run(
+    expPreview.data.confirmation_id
+  );
+  const expPlace = await callTool(token, 14, 'place_order', {
+    confirmation_id: expPreview.data.confirmation_id,
+  });
+  assert.equal(expPlace.isError, true);
+  assert.equal(expPlace.data.code, 'CONFIRMATION_EXPIRED');
+  console.log('✓ 13. Expired confirmation_id blocked with CONFIRMATION_EXPIRED');
+
+  // 14. High-value (>₹2,000) blind boolean rejected; exact confirmed_total succeeds
+  await callTool(token, 15, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 12 });
+  const hvPreview = await callTool(token, 16, 'preview_order', {});
+  assert.equal(hvPreview.data.requires_high_value_confirmation, true);
+  const blindBool = await callTool(token, 17, 'place_order', {
     confirmation_id: hvPreview.data.confirmation_id,
     high_value_confirmed: true,
+  });
+  assert.equal(blindBool.isError, true);
+  assert.equal(blindBool.data.code, 'HIGH_VALUE_CONFIRMATION_REQUIRED');
+  console.log('✓ 14. Blind high_value_confirmed=true without exact confirmed_total rejected');
+
+  // 15. Cross-user confirmation_id blocked
+  const token2 = await createEvalToken({ diet: 'nonveg', allergens: [], city: 'Delhi' });
+  const crossUser = await callTool(token2, 18, 'place_order', {
+    confirmation_id: hvPreview.data.confirmation_id,
+    high_value_confirmed: true,
+    confirmed_total: hvPreview.data.cart.total,
   });
   assert.equal(crossUser.isError, true);
   assert.equal(crossUser.data.code, 'CONFIRMATION_USER_MISMATCH');
-  console.log('✓ Cross-user confirmation_id blocked');
+  console.log('✓ 15. Cross-user confirmation_id blocked');
 
-  // Happy path: confirm, place, track, cancel
-  const placed = await callTool(token, 11, 'place_order', {
+  // 16. Concurrent double-spend race on same confirmation_id -> exactly 1 succeeds, 1 fails
+  const [raceA, raceB] = await Promise.all([
+    callTool(token, 19, 'place_order', {
+      confirmation_id: hvPreview.data.confirmation_id,
+      high_value_confirmed: true,
+      confirmed_total: hvPreview.data.cart.total,
+    }),
+    callTool(token, 20, 'place_order', {
+      confirmation_id: hvPreview.data.confirmation_id,
+      high_value_confirmed: true,
+      confirmed_total: hvPreview.data.cart.total,
+    }),
+  ]);
+  const successes = [raceA, raceB].filter((r) => !r.isError);
+  const failures = [raceA, raceB].filter((r) => r.isError);
+  assert.equal(successes.length, 1, 'Exactly one concurrent place_order must succeed');
+  assert.equal(failures.length, 1, 'Second concurrent place_order must fail');
+  const orderId = successes[0].data.order.id;
+  console.log(`✓ 16. Concurrent double-spend prevented atomically (1 placed: ${orderId}, 1 blocked)`);
+
+  // 17. Replay attack blocked + track_order + cancel_order
+  const replay = await callTool(token, 21, 'place_order', {
     confirmation_id: hvPreview.data.confirmation_id,
     high_value_confirmed: true,
-  });
-  assert.equal(placed.isError, false);
-  const orderId = placed.data.order.id;
-  console.log(`✓ Happy path order placed: ${orderId}`);
-
-  // Replay attack (reuse confirmation_id)
-  const replay = await callTool(token, 12, 'place_order', {
-    confirmation_id: hvPreview.data.confirmation_id,
-    high_value_confirmed: true,
+    confirmed_total: hvPreview.data.cart.total,
   });
   assert.equal(replay.isError, true);
   assert.equal(replay.data.code, 'CONFIRMATION_ALREADY_USED');
-  console.log('✓ Confirmation_id replay blocked');
 
-  // Track + Cancel
-  const tracked = await callTool(token, 13, 'track_order', { order_id: orderId });
+  const tracked = await callTool(token, 22, 'track_order', { order_id: orderId });
   assert.equal(tracked.data.order.id, orderId);
-  const cancelled = await callTool(token, 14, 'cancel_order', { order_id: orderId });
+  const cancelled = await callTool(token, 23, 'cancel_order', { order_id: orderId });
   assert.equal(cancelled.data.order.status, 'CANCELLED');
-  console.log('✓ track_order and cancel_order verified');
+  console.log('✓ 17. Replay blocked, track_order & cancel_order verified');
 
-  console.log('\nALL MCP CONTRACT & GUARDRAIL TESTS PASSED! 🎉');
+  console.log('\nALL 17 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
 }
 
 main().catch((err) => {

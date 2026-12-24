@@ -76,6 +76,7 @@ export function getDb(): DatabaseSync {
       diet TEXT NOT NULL DEFAULT 'veg',
       allergens_json TEXT NOT NULL DEFAULT '[]',
       budget INTEGER NOT NULL DEFAULT 500,
+      profile_version INTEGER NOT NULL DEFAULT 1,
       is_eval INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
@@ -130,8 +131,10 @@ export function getDb(): DatabaseSync {
       confirmation_id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
       cart_hash TEXT NOT NULL,
+      profile_version INTEGER NOT NULL DEFAULT 1,
       total INTEGER NOT NULL,
       requires_high_value_confirmation INTEGER NOT NULL DEFAULT 0,
+      high_value_approved_at TEXT,
       delivery_address TEXT NOT NULL,
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL,
@@ -188,11 +191,23 @@ export function getDb(): DatabaseSync {
     );
   `);
 
+  // Safe migrations for existing SQLite files
+  ensureColumn(db, 'users', 'profile_version', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'order_confirmations', 'profile_version', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'order_confirmations', 'high_value_approved_at', 'TEXT');
+
   seedDataset(db);
   seedDemoUser(db);
 
   dbInstance = db;
   return db;
+}
+
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
 }
 
 function seedDataset(db: DatabaseSync): void {

@@ -19,6 +19,7 @@ function rowToProfile(row: Record<string, unknown>): UserProfile {
     diet: normalizeDiet(String(row.diet)),
     allergens: JSON.parse(String(row.allergens_json || '[]')) as string[],
     budget: Number(row.budget),
+    profile_version: Number(row.profile_version ?? 1),
     created_at: String(row.created_at),
   };
 }
@@ -149,7 +150,7 @@ export function updateUserProfile(
 
   db.prepare(`
     UPDATE users
-    SET name = ?, city = ?, address = ?, lat = ?, lng = ?, diet = ?, allergens_json = ?, budget = ?
+    SET name = ?, city = ?, address = ?, lat = ?, lng = ?, diet = ?, allergens_json = ?, budget = ?, profile_version = profile_version + 1
     WHERE id = ?
   `).run(
     (patch.name ?? current.name).trim() || current.name,
@@ -219,11 +220,8 @@ export function createEvalUserAndToken(profile: {
 export function extractBearerToken(req: Request): string | null {
   const auth = req.headers.authorization;
   if (auth && auth.toLowerCase().startsWith('bearer ')) {
-    return auth.slice(7).trim();
-  }
-  const qToken = req.query.token;
-  if (typeof qToken === 'string' && qToken.trim()) {
-    return qToken.trim();
+    const token = auth.slice(7).trim();
+    return token || null;
   }
   return null;
 }
