@@ -48,9 +48,16 @@ NODE_ENV=development
 DATABASE_PATH=./data/twiggy.db
 ORDER_STAGE_MS=8000
 BASE_URL=http://localhost:3000
+
+# Optional live LLM tool-calling mode (falls back to deterministic planner if unset)
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-2.0-flash
+OPENAI_API_KEY=
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini
 ```
 
-> Genie runs out of the box using a deterministic tool-calling planner (`mode: 'deterministic'`) with zero external API keys required. The typed `AgentResult` contract (`mode: 'llm' | 'deterministic'`) keeps the agent ready to plug in an external LLM provider later without changing the MCP or guardrail layers.
+> When `GEMINI_API_KEY` or `OPENAI_API_KEY` (including OpenAI-compatible endpoints like Groq or OpenRouter via `OPENAI_BASE_URL`) is configured, Genie runs a live multi-step LLM tool-calling loop (`src/server/llm.ts`) against the same 8 guarded commerce tools. If neither key is set or an upstream call errors, it falls back cleanly to the deterministic tool-calling planner.
 
 ## Demo Logins
 
@@ -72,16 +79,17 @@ curl -X POST http://localhost:3000/api/eval/token \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
 
-Returns:
+Returns strictly (HTTP 200):
 
 ```json
 {
-  "token": "twg_...",
-  "user": { "id": "U_EVAL_...", "diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500 }
+  "token": "twg_..."
 }
 ```
 
 ### MCP Client Config (Claude Desktop / Cursor / MCP Inspector)
+
+> **Security note:** Authentication is strictly `Authorization: Bearer <token>`. Query-string tokens (`?token=...`) are rejected with `401`.
 
 ```json
 {
@@ -102,14 +110,14 @@ Returns:
 - `get_menu`
 - `add_to_cart`
 - `view_cart`
-- `preview_order` *(returns single-use, 10-minute `confirmation_id`)*
-- `place_order` *(requires valid `confirmation_id`; requires `high_value_confirmed: true` above ₹2,000)*
+- `preview_order` *(returns single-use, 10-minute `confirmation_id` bound to `user_id`, `profile_version`, `diet`, `allergens`, `delivery_address`, `cart_hash`, and `total`)*
+- `place_order` *(atomically consumes `confirmation_id` via `BEGIN IMMEDIATE` + conditional `UPDATE ... WHERE used_at IS NULL`; rejects stale `PROFILE_CHANGED` / `CART_CHANGED` / `CONFIRMATION_EXPIRED`; orders `> ₹2,000` require either independent server-recorded approval via `POST /api/orders/confirm-high-value` or `high_value_confirmed: true` paired with exact `confirmed_total`)*
 - `track_order`
 - `cancel_order`
 
 ## Verification & Evals
 
-### Run MCP Contract & Guardrail Tests
+### Run Adversarial MCP Contract & Security Suite (17 Tests)
 
 With the server running (`npm start`):
 
@@ -117,25 +125,36 @@ With the server running (`npm start`):
 npm run test:mcp
 ```
 
-Verifies: `/api/health`, 401 on unauthenticated `/mcp`, `POST /api/eval/token`, all 8 exact MCP tool names, prompt-injection stripping (`R023`/`R041`), allergen trap, diet trap, closed-restaurant trap, missing `confirmation_id`, `> ₹2,000` high-value trap, cross-user `confirmation_id` isolation, replay attack protection, `track_order`, and `cancel_order`.
+Verified **17 / 17 passing** against `http://localhost:3000/mcp`:
+- Strict `POST /api/eval/token` response (`{ "token": "..." }`, HTTP 200)
+- `401` on unauthenticated `/mcp` and `401` on query-string `?token=` bypass attempts
+- All 8 exact MCP tool names exposed over Streamable HTTP
+- Prompt-injection stripping (`R023` / `R041`)
+- Allergen trap (`ALLERGEN_VIOLATION`), Veg & Jain diet traps (`DIET_VIOLATION`), closed-restaurant trap (`RESTAURANT_CLOSED`)
+- Missing `confirmation_id`, cart tampering (`CART_CHANGED`), profile/address mutation (`PROFILE_CHANGED`), confirmation expiry (`CONFIRMATION_EXPIRED`)
+- High-value `> ₹2,000` blind boolean rejection (`HIGH_VALUE_CONFIRMATION_REQUIRED`) vs exact `confirmed_total`
+- Cross-user `confirmation_id` isolation (`CONFIRMATION_USER_MISMATCH`)
+- Concurrent double-spend race (`Promise.all` → exactly 1 succeeds, 1 blocked atomically)
+- Replay protection (`CONFIRMATION_ALREADY_USED`), `track_order`, and `cancel_order`
 
-### Run M6 Eval Harness (40 Intents)
+### Run M6 HTTP + MCP End-to-End Eval Harness (40 Intents)
 
 ```bash
 npm run eval
 ```
 
-Latest measured run (`eval-results.json`, `deterministic-tool-agent` mode):
+Runs every intent over real HTTP (`POST /api/eval/token` → `POST /api/chat` → remote MCP `view_cart`). Latest measured run (`eval-results.json`):
 
 | Metric | Result |
 | --- | --- |
+| Transport | **Real HTTP + Remote MCP (`view_cart`)** |
 | Task success rate | **40 / 40 (100.0%)** |
 | Constraint violations (diet / allergen) | **0** |
 | Average tool calls / intent | **4.3** |
-| Average latency | **19 ms** |
-| Estimated LLM cost | **$0.0000** |
+| Latency (avg / p50 / p95) | **8 ms / 9 ms / 15 ms** |
+| Estimated LLM cost | **$0.0000** (set `GEMINI_API_KEY` or `OPENAI_API_KEY` for live LLM tool-calling mode) |
 
-**Eval failure found & fixed (39/40 → 40/40):** Intent #5 (`"order 10 paneer biryanis for the office"`, Pune, budget ₹400) originally failed the `> ₹2,000` high-value confirmation check because the dataset contains **0** dishes matching the exact phrase `"paneer biryani"` in Pune, causing the agent to fall back to an unrelated ₹100 dish (`Gulab Jamun (Combo)`, total ₹1,050). Adding ranked **token-overlap matching** (`bestFallbackScore` in `src/server/agent.ts`) lets the agent select the closest matching paneer/biryani dish in the city (₹343–₹409 each, exceeding ₹2,000 for 10 units), cleanly triggering the high-value guardrail and raising eval performance to **40/40 (100.0%)**.
+**Eval failure found & fixed (39/40 → 40/40):** Intent #5 (`"order 10 paneer biryanis for the office"`, Pune, budget ₹400) originally failed the `> ₹2,000` high-value confirmation check because the dataset contains **0** dishes matching the exact phrase `"paneer biryani"` in Pune, causing the agent to fall back to an unrelated ₹100 dish (`Gulab Jamun (Combo)`, total ₹1,050). Adding ranked **token-overlap matching** (`bestFallbackScore` in `src/server/agent.ts`) selects the closest matching Pune veg paneer/biryani dish (`₹343–₹409` each, exceeding ₹2,000 for 10 units), cleanly triggering the high-value guardrail and raising eval performance to **40/40 (100.0%)**.
 
 ## Repository Structure
 
@@ -148,13 +167,14 @@ twiggy-genie-mcp/
 │   └── test-mcp.ts            # Live /mcp contract & adversarial guardrail test suite
 ├── src/
 │   ├── server/
-│   │   ├── agent.ts           # Streaming Genie agent (multi-turn, Hinglish, trace events)
-│   │   ├── auth.ts            # scrypt auth, SHA-256 session tokens, /api/eval/token
-│   │   ├── commerce.ts        # Search, menus, cart, orders, Haversine ETA, SSE simulator
-│   │   ├── db.ts              # node:sqlite WAL database & deterministic dataset seeder
+│   │   ├── agent.ts           # Streaming Genie agent (multi-turn, Hinglish, high-value gate)
+│   │   ├── auth.ts            # scrypt auth, strict Bearer-only sessions, /api/eval/token
+│   │   ├── commerce.ts        # Search, menus, cart, atomic orders, ETA, timer rehydration
+│   │   ├── db.ts              # node:sqlite WAL DB, safe migrations, dataset seeder
 │   │   ├── group.ts           # Shareable group orders
 │   │   ├── guardrails.ts      # Diet, allergen, closed-store, >₹2,000, injection sanitizer
 │   │   ├── index.ts           # Express server (REST API, SSE, static SPA, /mcp)
+│   │   ├── llm.ts             # Multi-step OpenAI-compatible / Gemini tool-calling loop
 │   │   └── mcp.ts             # Stateless Streamable HTTP MCP server (8 Zod-typed tools)
 │   └── shared/types.ts        # Shared TypeScript domain contracts
 ├── web/                       # React 19 + Vite + Tailwind CSS v4 streaming web UI
@@ -174,8 +194,8 @@ twiggy-genie-mcp/
 ```bash
 npm run typecheck   # Strict tsc check for web and server
 npm run build       # Vite frontend build + server TypeScript compile
-npm run eval        # 40-intent M6 harness (exits non-zero on failure/violation)
-npm run test:mcp    # Live /mcp contract & guardrail suite (server running)
+npm run test:mcp    # 17-test adversarial HTTP/MCP suite (server running)
+npm run eval        # 40-intent HTTP + remote MCP eval harness (server running; non-zero exit on failure)
 ```
 
 ## AI Usage Log

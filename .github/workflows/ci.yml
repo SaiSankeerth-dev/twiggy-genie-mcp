@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify:
-    name: Typecheck, Build, Eval & MCP Contract Tests
+    name: Typecheck, Build, Live Eval & Adversarial MCP Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -31,18 +31,7 @@ jobs:
       - name: Build frontend and server
         run: npm run build
 
-      - name: Run 40-intent M6 evaluation harness
-        run: npm run eval
-
-      - name: Upload eval report artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: eval-results
-          path: eval-results.json
-          if-no-files-found: warn
-
-      - name: Run live MCP contract & guardrail tests
+      - name: Run live HTTP + MCP eval harness (40 intents) and adversarial security suite (17 tests)
         env:
           PORT: 3000
           BASE_URL: http://127.0.0.1:3000
@@ -69,3 +58,12 @@ jobs:
           fi
 
           npm run test:mcp
+          npm run eval
+
+      - name: Upload eval report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: eval-results.json
+          if-no-files-found: warn
