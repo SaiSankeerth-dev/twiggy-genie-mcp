@@ -92,13 +92,13 @@ const OPENAI_TOOLS = [
     type: 'function',
     function: {
       name: 'place_order',
-      description: 'Place an order ONLY after the user explicitly confirmed the preview. For orders above ₹2,000, user must explicitly confirm the exact total.',
+      description: 'Place an order ONLY after the user explicitly confirmed the preview. For orders above ₹2,000, the server strictly rejects self-asserted flags and requires independent user approval recorded via POST /api/orders/confirm-high-value.',
       parameters: {
         type: 'object',
         properties: {
           confirmation_id: { type: 'string' },
-          high_value_confirmed: { type: 'boolean' },
-          confirmed_total: { type: 'number' },
+          high_value_confirmed: { type: 'boolean', description: 'Ignored as sole proof for orders > ₹2,000; server enforces independent approval' },
+          confirmed_total: { type: 'number', description: 'Optional total echo; server enforces independent approval' },
         },
         required: ['confirmation_id'],
       },
@@ -261,6 +261,7 @@ export async function runLlmToolLoop(
         tool_choice: 'auto',
         temperature: 0.2,
       }),
+      signal: AbortSignal.timeout(30000),
     });
 
     if (!res.ok) return null;

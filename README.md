@@ -156,7 +156,7 @@ Runs every intent over real HTTP (`POST /api/eval/token` → `POST /api/chat` �
 | Task success rate | **40 / 40 (100.0%)** |
 | Constraint violations (diet / allergen) | **0** |
 | Average tool calls / intent | **4.3** |
-| Latency (avg / p50 / p95) | **8 ms / 9 ms / 15 ms** |
+| Latency (avg / p50 / p95 / p99) | **6 ms / 7 ms / 11 ms / 12 ms** |
 | Estimated LLM cost | **$0.0000** (set `GEMINI_API_KEY` or `OPENAI_API_KEY` for live LLM tool-calling mode) |
 
 **Eval failure found & fixed (39/40 → 40/40):** Intent #5 (`"order 10 paneer biryanis for the office"`, Pune, budget ₹400) originally failed the `> ₹2,000` high-value confirmation check because the dataset contains **0** dishes matching the exact phrase `"paneer biryani"` in Pune, causing the agent to fall back to an unrelated ₹100 dish (`Gulab Jamun (Combo)`, total ₹1,050). Adding ranked **token-overlap matching** (`bestFallbackScore` in `src/server/agent.ts`) selects the closest matching Pune veg paneer/biryani dish (`₹343–₹409` each, exceeding ₹2,000 for 10 units), cleanly triggering the high-value guardrail and raising eval performance to **40/40 (100.0%)**.

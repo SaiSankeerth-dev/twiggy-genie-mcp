@@ -318,7 +318,14 @@ export async function runGenieAgent(
 
     const approvedTotal = isExplicitHighValueConfirm ? state.pending_high_value_total : undefined;
     if (isExplicitHighValueConfirm && approvedTotal != null) {
-      approveHighValueConfirmation(user, state.pending_confirmation_id, approvedTotal);
+      try {
+        approveHighValueConfirmation(user, state.pending_confirmation_id, approvedTotal);
+      } catch (err) {
+        const msgText = err instanceof Error ? err.message : 'High-value approval failed.';
+        reply = `Could not approve this high-value order: ${msgText}`;
+        refusedOrSubstituted = true;
+        return finish();
+      }
     }
 
     const placeRes = await runTool(

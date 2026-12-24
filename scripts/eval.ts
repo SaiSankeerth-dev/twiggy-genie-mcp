@@ -200,6 +200,7 @@ async function main() {
     avg_latency_ms: Math.round(latencies.reduce((s, x) => s + x, 0) / latencies.length),
     p50_latency_ms: percentile(sortedLat, 50),
     p95_latency_ms: percentile(sortedLat, 95),
+    p99_latency_ms: percentile(sortedLat, 99),
     estimated_cost_usd: 0,
     failures,
   };
@@ -210,7 +211,7 @@ async function main() {
   console.log(`Task success:          ${passed}/${intents.length} (${report.task_success_rate})`);
   console.log(`Constraint violations: ${report.constraint_violations}`);
   console.log(`Avg tool calls:        ${report.avg_tool_calls}`);
-  console.log(`Latency (avg/p50/p95): ${report.avg_latency_ms}ms / ${report.p50_latency_ms}ms / ${report.p95_latency_ms}ms`);
+  console.log(`Latency (avg/p50/p95/p99): ${report.avg_latency_ms}ms / ${report.p50_latency_ms}ms / ${report.p95_latency_ms}ms / ${report.p99_latency_ms}ms`);
   console.log(`Agent mode:            ${report.mode}`);
   if (failures.length > 0) {
     console.log('\nFailures:');

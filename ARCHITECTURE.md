@@ -26,7 +26,7 @@ flowchart LR
    - **Diet enforcement**: `veg` (`veg_type === 'veg'`), `jain` (`veg_type === 'veg' && jain_friendly`), `eggetarian` (`veg` or `egg`), `nonveg` (all).
    - **Allergen enforcement**: Blocks any dish whose `allergens` array intersects the user's profile allergens.
    - **Closed restaurants**: `is_open === false` blocks `add_to_cart`, `preview_order`, and `place_order`.
-   - **High-value budget trap**: Orders exceeding `₹2,000` reject blind booleans; `place_order` requires either independent server-recorded approval (`POST /api/orders/confirm-high-value`, setting `high_value_approved_at`) or `high_value_confirmed: true` paired with the exact `confirmed_total`.
+   - **High-value budget trap**: Orders exceeding `₹2,000` strictly require independent server-recorded approval (`POST /api/orders/confirm-high-value`, setting `high_value_approved_at`). Self-asserted MCP arguments (`high_value_confirmed: true` / `confirmed_total`) are rejected with `HIGH_VALUE_CONFIRMATION_REQUIRED`.
    - **Prompt injection defense**: Restaurant descriptions are sanitized by `sanitizeUntrustedText()` and flagged with `injection_detected: true` plus an explicit `data_notice` separating catalog data from instructions.
 5. **Commerce API (`src/server/commerce.ts`)**: Haversine distance-based ETA (`prep_minutes + max(5, round(distance_km * 3.5 + 3))`), single-restaurant cart rules, GST (5%) & delivery fee (`₹29`, free above `₹499`), and an in-process order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) broadcasting over EventEmitter/SSE with startup timer recovery (`rehydrateOrderSimulators()`).
 6. **Remote MCP Server (`src/server/mcp.ts`)**: Built with `@modelcontextprotocol/sdk` using `StreamableHTTPServerTransport` at `/mcp`. Exposes the exact 8 tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) with typed Zod schemas.
@@ -40,7 +40,7 @@ By enforcing `confirmation_id` in code inside `order_confirmations`:
 - Every `preview_order` call generates a cryptographically random, single-use token bound to `(user_id, profile_version, diet, allergens, normalized delivery_address, items, total)` with a 10-minute expiry.
 - `place_order` re-fetches the live user profile and rejects missing, unknown, expired, already-used, cross-user, profile-mutated (`PROFILE_CHANGED`), or cart-mutated (`CART_CHANGED`) tokens.
 - Consumption runs atomically inside `BEGIN IMMEDIATE` via `UPDATE order_confirmations SET used_at = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL AND expires_at >= ?`, verifying `changes === 1` to block concurrent double-spend races.
-- Orders over `₹2,000` additionally require either `high_value_approved_at` (set by `POST /api/orders/confirm-high-value`) or `high_value_confirmed: true` paired with the exact `confirmed_total`.
+- Orders over `₹2,000` strictly require `high_value_approved_at` (set by `POST /api/orders/confirm-high-value` bound to `user_id`, `profile_version`, `confirmation_id`, and exact `total`). Self-asserted MCP flags are never accepted as proof of consent.
 
 This guarantees that even a fully compromised or jailbroken AI client **cannot** place an unauthorized, tampered, or stale order.
 

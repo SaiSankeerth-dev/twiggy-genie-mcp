@@ -360,6 +360,17 @@ async function main() {
   assert.ok(initResp?.result?.protocolVersion, 'Expected protocolVersion in initialize response');
   assert.ok(initResp?.result?.capabilities?.tools, 'Expected tools capability in initialize response');
 
+  const notifRes = await fetch(`${BASE}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+  });
+  assert.ok(notifRes.status === 202 || notifRes.status === 200, `Expected 202/200 for notifications/initialized, got ${notifRes.status}`);
+
   const badMethodResp = await mcpCall(token, 36, 'tools/nonexistent_method', {});
   assert.ok(badMethodResp?.error, 'Expected JSON-RPC error for unknown method');
 
@@ -369,7 +380,7 @@ async function main() {
   });
   const negRejected = Boolean(negQtyResp?.error || negQtyResp?.result?.isError);
   assert.equal(negRejected, true, 'Expected negative quantity via MCP add_to_cart to be rejected');
-  console.log('✓ 22. MCP protocol initialize, invalid JSON-RPC method, and negative quantity Zod validation verified');
+  console.log('✓ 22. MCP protocol initialize, notifications/initialized, invalid JSON-RPC method, and negative quantity Zod validation verified');
 
   console.log('\nALL 22 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
 }

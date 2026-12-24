@@ -528,7 +528,7 @@ export function previewOrder(user: UserProfile, deliveryAddress?: string): Order
   );
 
   const msg = requiresHighValue
-    ? `Order total is ₹${cart.total} (above ₹${HIGH_VALUE_THRESHOLD}). Independent high-value confirmation required: approve the exact total ₹${cart.total} via POST /api/orders/confirm-high-value or pass high_value_confirmed=true with confirmed_total=${cart.total} after explicit user approval.`
+    ? `Order total is ₹${cart.total} (above ₹${HIGH_VALUE_THRESHOLD}). Independent server-recorded user approval is required via POST /api/orders/confirm-high-value with confirmation_id and confirmed_total=${cart.total} before calling place_order.`
     : `Preview ready for ${cart.item_count} item(s) from ${cart.restaurant_name}. Total: ₹${cart.total}, ETA ~${cart.eta_minutes} min. Confirm to place order using confirmation_id.`;
 
   return {
@@ -547,6 +547,7 @@ export function approveHighValueConfirmation(
   confirmedTotal: number
 ): { ok: true; confirmation_id: string; approved_total: number; approved_at: string } {
   const db = getDb();
+  const liveUser = getUserById(user.id) || user;
   const conf = db
     .prepare('SELECT * FROM order_confirmations WHERE confirmation_id = ?')
     .get(confirmationId.trim()) as Record<string, unknown> | undefined;
@@ -554,7 +555,7 @@ export function approveHighValueConfirmation(
   if (!conf) {
     throw new CommerceError('Invalid confirmation_id.', 'INVALID_CONFIRMATION_ID', 400);
   }
-  if (String(conf.user_id) !== user.id) {
+  if (String(conf.user_id) !== liveUser.id) {
     throw new CommerceError('This confirmation_id belongs to a different user.', 'CONFIRMATION_USER_MISMATCH', 403);
   }
   if (conf.used_at) {
@@ -563,7 +564,14 @@ export function approveHighValueConfirmation(
   if (new Date(String(conf.expires_at)).getTime() < Date.now()) {
     throw new CommerceError('This confirmation_id has expired.', 'CONFIRMATION_EXPIRED', 410);
   }
-  if (Number(confirmedTotal) !== Number(conf.total)) {
+  if (Number(conf.profile_version ?? 1) !== liveUser.profile_version) {
+    throw new CommerceError(
+      'Your profile (address, diet, or allergens) changed since preview_order. Call preview_order again before approving.',
+      'PROFILE_CHANGED',
+      409
+    );
+  }
+  if (typeof confirmedTotal !== 'number' || !Number.isFinite(confirmedTotal) || confirmedTotal !== Number(conf.total)) {
     throw new CommerceError(
       `Confirmed total ₹${confirmedTotal} does not match preview total ₹${conf.total}.`,
       'HIGH_VALUE_TOTAL_MISMATCH',
@@ -574,7 +582,7 @@ export function approveHighValueConfirmation(
   const now = new Date().toISOString();
   db.prepare(
     'UPDATE order_confirmations SET high_value_approved_at = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL'
-  ).run(now, confirmationId.trim(), user.id);
+  ).run(now, confirmationId.trim(), liveUser.id);
 
   return { ok: true, confirmation_id: confirmationId.trim(), approved_total: Number(conf.total), approved_at: now };
 }
