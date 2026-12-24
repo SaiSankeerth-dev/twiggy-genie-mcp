@@ -223,25 +223,22 @@ async function main() {
   assert.equal(crossUser.data.code, 'CONFIRMATION_USER_MISMATCH');
   console.log('✓ 15. Cross-user confirmation_id blocked');
 
-  // 16. Concurrent double-spend race on same confirmation_id -> exactly 1 succeeds, 1 fails
-  const [raceA, raceB] = await Promise.all([
-    callTool(token, 19, 'place_order', {
-      confirmation_id: hvPreview.data.confirmation_id,
-      high_value_confirmed: true,
-      confirmed_total: hvPreview.data.cart.total,
-    }),
-    callTool(token, 20, 'place_order', {
-      confirmation_id: hvPreview.data.confirmation_id,
-      high_value_confirmed: true,
-      confirmed_total: hvPreview.data.cart.total,
-    }),
-  ]);
-  const successes = [raceA, raceB].filter((r) => !r.isError);
-  const failures = [raceA, raceB].filter((r) => r.isError);
-  assert.equal(successes.length, 1, 'Exactly one concurrent place_order must succeed');
-  assert.equal(failures.length, 1, 'Second concurrent place_order must fail');
+  // 16. 20x concurrent double-spend race on same confirmation_id -> exactly 1 succeeds, 19 blocked
+  const raceResults = await Promise.all(
+    Array.from({ length: 20 }, (_, i) =>
+      callTool(token, 100 + i, 'place_order', {
+        confirmation_id: hvPreview.data.confirmation_id,
+        high_value_confirmed: true,
+        confirmed_total: hvPreview.data.cart.total,
+      })
+    )
+  );
+  const successes = raceResults.filter((r) => !r.isError);
+  const failures = raceResults.filter((r) => r.isError);
+  assert.equal(successes.length, 1, 'Exactly one of 20 concurrent place_order calls must succeed');
+  assert.equal(failures.length, 19, '19 of 20 concurrent place_order calls must fail');
   const orderId = successes[0].data.order.id;
-  console.log(`✓ 16. Concurrent double-spend prevented atomically (1 placed: ${orderId}, 1 blocked)`);
+  console.log(`✓ 16. 20x concurrent double-spend prevented atomically (1 placed: ${orderId}, 19 blocked)`);
 
   // 17. Replay attack blocked + track_order + cancel_order
   const replay = await callTool(token, 21, 'place_order', {
@@ -258,18 +255,26 @@ async function main() {
   assert.equal(cancelled.data.order.status, 'CANCELLED');
   console.log('✓ 17. Replay blocked, track_order & cancel_order verified');
 
-  // 18. REST quantity boundary attacks (0, -1, 1.5, 51, 1e100) all rejected with 400
+  // 18. REST POST & PATCH quantity boundary attacks (0, -1, 1.5, 1.9, 51, 1e100, missing/null) all rejected with 400
   for (const badQty of [0, -1, 1.5, 51, 1e100]) {
     const qRes = await fetch(`${BASE}/api/cart/items`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ dish_id: safeVegDish.id, quantity: badQty }),
     });
-    assert.equal(qRes.status, 400, `Expected 400 for quantity=${badQty}, got ${qRes.status}`);
+    assert.equal(qRes.status, 400, `Expected 400 on POST for quantity=${badQty}, got ${qRes.status}`);
   }
-  console.log('✓ 18. Quantity boundaries (0, -1, 1.5, 51, 1e100) rejected on REST');
+  for (const badPatch of [1.9, 0.5, -1, 51, null, '2']) {
+    const pRes = await fetch(`${BASE}/api/cart/items/${safeVegDish.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ quantity: badPatch }),
+    });
+    assert.equal(pRes.status, 400, `Expected 400 on PATCH for quantity=${String(badPatch)}, got ${pRes.status}`);
+  }
+  console.log('✓ 18. POST & PATCH quantity boundaries (fractional, negative, >50, null) rejected with 400');
 
-  // 19. Full diet & allergen matrix (Eggetarian + Jain/gluten + Nonveg/shellfish)
+  // 19. Full diet & allergen matrix (Eggetarian + Jain/gluten)
   const eggToken = await createEvalToken({ diet: 'eggetarian', allergens: [], city: 'Delhi' });
   const trapEgg = await callTool(eggToken, 24, 'add_to_cart', { dish_id: nonVegDish.id, quantity: 1 });
   assert.equal(trapEgg.isError, true);
@@ -284,7 +289,30 @@ async function main() {
   assert.equal(trapJainGluten.data.code, 'ALLERGEN_VIOLATION');
   console.log('✓ 19. Eggetarian & Jain+gluten allergen matrix verified');
 
-  console.log('\nALL 19 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
+  // 20. Independent high-value approval: mismatched total rejected; cart mutation after approval rejected
+  await callTool(token, 26, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 12 });
+  const hv2 = await callTool(token, 27, 'preview_order', {});
+  const wrongTotalRes = await fetch(`${BASE}/api/orders/confirm-high-value`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ confirmation_id: hv2.data.confirmation_id, confirmed_total: hv2.data.cart.total + 1 }),
+  });
+  assert.equal(wrongTotalRes.status, 409);
+  const okApprovalRes = await fetch(`${BASE}/api/orders/confirm-high-value`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ confirmation_id: hv2.data.confirmation_id, confirmed_total: hv2.data.cart.total }),
+  });
+  assert.equal(okApprovalRes.status, 200);
+  await callTool(token, 28, 'add_to_cart', { dish_id: sameRestDish2.id, quantity: 1 });
+  const mutatedAfterApproval = await callTool(token, 29, 'place_order', {
+    confirmation_id: hv2.data.confirmation_id,
+  });
+  assert.equal(mutatedAfterApproval.isError, true);
+  assert.equal(mutatedAfterApproval.data.code, 'CART_CHANGED');
+  console.log('✓ 20. High-value approval mismatched total & post-approval cart mutation both blocked');
+
+  console.log('\nALL 20 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
 }
 
 main().catch((err) => {

@@ -166,7 +166,12 @@ app.get('/api/cart', requireAuth, (req: AuthenticatedRequest, res) => {
 app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
   try {
     const { dish_id, quantity, replace_restaurant } = req.body || {};
-    const cart = addToCart(req.user!, String(dish_id || ''), Number(quantity ?? 1), {
+    const qty = quantity === undefined ? 1 : quantity;
+    if (typeof qty !== 'number') {
+      res.status(400).json({ error: 'Quantity must be an integer between 1 and 50.', code: 'INVALID_QUANTITY' });
+      return;
+    }
+    const cart = addToCart(req.user!, String(dish_id || ''), qty, {
       replace_restaurant: Boolean(replace_restaurant),
     });
     res.json({ cart });
@@ -177,7 +182,12 @@ app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
 
 app.patch('/api/cart/items/:dishId', requireAuth, (req: AuthenticatedRequest, res) => {
   try {
-    const cart = updateCartItemQuantity(req.user!, String(req.params.dishId), Number(req.body?.quantity ?? 0));
+    const qty = req.body?.quantity;
+    if (typeof qty !== 'number') {
+      res.status(400).json({ error: 'Quantity must be an integer between 0 and 50.', code: 'INVALID_QUANTITY' });
+      return;
+    }
+    const cart = updateCartItemQuantity(req.user!, String(req.params.dishId), qty);
     res.json({ cart });
   } catch (err) {
     handleApiError(res, err);
