@@ -31,9 +31,9 @@ flowchart LR
 5. **Commerce API (`src/server/commerce.ts`)**: Haversine distance-based ETA (`prep_minutes + max(5, round(distance_km * 3.5 + 3))`), single-restaurant cart rules, GST (5%) & delivery fee (`₹29`, free above `₹499`), and an in-process order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) broadcasting over EventEmitter/SSE with startup timer recovery (`rehydrateOrderSimulators()`).
 6. **Remote MCP Server (`src/server/mcp.ts`)**: Built with `@modelcontextprotocol/sdk` using `StreamableHTTPServerTransport` at `/mcp`. Exposes the exact 8 tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) with typed Zod schemas.
 7. **Genie Agent (`src/server/agent.ts` + `src/server/llm.ts`)**: Executes the same domain tools with streaming SSE trace events (`tool_start`, `tool_end`, `delta`, `preview`, `order`, `done`). Runs a real multi-step OpenAI-compatible/Gemini tool-calling loop when `GEMINI_API_KEY` or `OPENAI_API_KEY` is configured, falling back cleanly to the deterministic planner when unset. Enforces in code (not just prompts) that:
-   - `preview_order` immediately stops tool execution and returns control to the user via a tool-less summary turn — `place_order` cannot run in the same turn or batch (even in `[place_order, preview_order]` order).
+   - `preview_order` immediately stops remaining tool calls in that batch and returns control to the user via a tool-less summary turn — `place_order` cannot execute in the same turn or batch (even in `[place_order, preview_order]` order).
    - `add_to_cart` defaults `replace_restaurant` to `false` (`args.replace_restaurant === true`), never silently wiping a cart from another restaurant.
-   - `preview_order` ignores LLM-supplied `delivery_address` overrides unless the user's own message requested an address change, neutralizing paraphrased prompt injections.
+   - The LLM `preview_order` tool accepts no `delivery_address` parameter and always uses the authenticated user's saved address. Address changes are only permitted via authenticated `PATCH /api/profile` (which bumps `profile_version` and invalidates prior confirmations).
    - Negated/conditional replies and generic `"yes"` on `> ₹2,000` orders are blocked from placing orders.
 
 ## Why the `confirmation_id` Lives in Code
@@ -43,7 +43,8 @@ Prompt instructions alone are probabilistic: an LLM can be tricked by ambiguous 
 By enforcing `confirmation_id` in code inside `order_confirmations`:
 - Every `preview_order` call generates a cryptographically random, single-use token bound to `(user_id, profile_version, diet, allergens, normalized delivery_address, items, total)` with a 10-minute expiry.
 - `place_order` re-fetches the live user profile and rejects missing, unknown, expired, already-used, cross-user, profile-mutated (`PROFILE_CHANGED`), or cart-mutated (`CART_CHANGED`) tokens.
-- Consumption runs atomically inside `BEGIN IMMEDIATE` via `UPDATE order_confirmations SET used_at = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL AND expires_at >= ?`, verifying `changes === 1` to block concurrent double-spend races.
+- Consumption runs atomically inside `BEGIN IMMEDIATE` via `UPDATE order_confirmations SET used_at = ?, order_id = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL AND expires_at >= ?`, verifying `changes === 1` to block concurrent double-spend races and permanently binding the confirmation to the committed `order_id`.
+- **Lost HTTP response recovery**: If the DB commits and the response drops, retrying `place_order` returns `CONFIRMATION_ALREADY_USED` with `details.order_id` (scoped to `user_id`), and `GET /api/orders/by-confirmation/:confirmationId` returns the exact committed order (returning `404` to any other user) without ever creating a duplicate.
 - Orders over `₹2,000` strictly require `high_value_approved_at` (set by `POST /api/orders/confirm-high-value` bound to `user_id`, `profile_version`, `confirmation_id`, and exact `total`). Self-asserted MCP flags are never accepted as proof of consent.
 
 This guarantees that even a fully compromised or jailbroken AI client **cannot** place an unauthorized, tampered, or stale order.
@@ -55,7 +56,7 @@ This guarantees that even a fully compromised or jailbroken AI client **cannot**
 - `restaurants`: `id` (`R001`–`R120`), metadata, `lat`/`lng`, `is_open`, `price_band`
 - `dishes`: `id` (`D0001`–`D3000`), `restaurant_id`, `veg_type`, `jain_friendly`, `spice_level`, `allergens_json`, `price`, `prep_minutes`
 - `cart_items`: `(user_id, dish_id)` composite PK, `quantity`
-- `order_confirmations`: `confirmation_id`, `user_id`, `cart_hash`, `profile_version`, `total`, `requires_high_value_confirmation`, `high_value_approved_at`, `expires_at`, `used_at`
+- `order_confirmations`: `confirmation_id`, `user_id`, `cart_hash`, `profile_version`, `total`, `requires_high_value_confirmation`, `high_value_approved_at`, `expires_at`, `used_at`, `order_id`
 - `orders`: `id`, `user_id`, `status`, itemized snapshot, `status_history_json`
 - `group_orders` / `group_order_items`: shareable group ordering code and friend items
 - `chat_sessions`: per-user conversational state for multi-turn edits

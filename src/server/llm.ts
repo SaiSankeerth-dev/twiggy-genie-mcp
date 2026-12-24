@@ -81,10 +81,10 @@ const OPENAI_TOOLS = [
     type: 'function',
     function: {
       name: 'preview_order',
-      description: 'Preview the cart and obtain a single-use confirmation_id. The runtime ALWAYS pauses and returns control to the user after preview_order.',
+      description: 'Preview the cart at the user saved profile address and obtain a single-use confirmation_id. The runtime ALWAYS pauses and returns control to the user after preview_order. Address changes are only permitted via authenticated profile updates.',
       parameters: {
         type: 'object',
-        properties: { delivery_address: { type: 'string' } },
+        properties: {},
       },
     },
   },
@@ -149,9 +149,6 @@ export interface LlmExecutionContext {
   previewIssuedThisTurn: boolean;
 }
 
-const ADDRESS_CHANGE_INTENT_RE =
-  /\b(deliver(y|ing)?\s+(it\s+)?to|change\s+(the\s+)?(delivery\s+)?address|new\s+address|send\s+(it\s+)?to|ship\s+to)\b/i;
-
 const NEGATION_OR_CONDITION_RE =
   /\b(don't|do not|dont|wait|hold on|not yet|but|change|instead|first|before)\b/i;
 
@@ -212,13 +209,9 @@ function executeNamedTool(
     case 'view_cart':
       return { data: viewCart(user) };
     case 'preview_order': {
-      // Structural prompt-injection boundary: ignore LLM-supplied delivery_address overrides
-      // unless the user's own message asked to change the delivery address.
-      const requestedAddress =
-        args.delivery_address && ADDRESS_CHANGE_INTENT_RE.test(ctx.userMessage)
-          ? String(args.delivery_address)
-          : undefined;
-      const p = previewOrder(user, requestedAddress);
+      // Structural address integrity: the LLM tool has ZERO authority to alter delivery_address.
+      // Address changes are only accepted via authenticated PATCH /api/profile (which bumps profile_version).
+      const p = previewOrder(user, undefined);
       ctx.previewIssuedThisTurn = true;
       return { data: p, preview: p };
     }
@@ -373,7 +366,8 @@ export async function runLlmToolLoop(
       ctx.previewIssuedThisTurn = true;
     }
 
-    for (const tc of msg.tool_calls) {
+    for (let i = 0; i < msg.tool_calls.length; i++) {
+      const tc = msg.tool_calls[i];
       let args: Record<string, unknown> = {};
       try {
         args = JSON.parse(tc.function.arguments || '{}');
@@ -426,6 +420,32 @@ export async function runLlmToolLoop(
         tool_call_id: tc.id,
         content: contentText,
       });
+
+      // Immediately stop processing remaining tool calls once preview_order succeeds
+      if (ctx.previewIssuedThisTurn && preview) {
+        for (let j = i + 1; j < msg.tool_calls.length; j++) {
+          const skipped = msg.tool_calls[j];
+          const ev: ToolTraceEvent = {
+            id: `tc_${crypto.randomBytes(4).toString('hex')}`,
+            tool: skipped.function.name,
+            input: {},
+            output_summary: 'Skipped: paused immediately after preview_order pending user confirmation.',
+            ok: false,
+            duration_ms: 0,
+          };
+          toolCalls.push(ev);
+          callbacks?.onToolEnd?.(ev);
+          messages.push({
+            role: 'tool',
+            tool_call_id: skipped.id,
+            content: JSON.stringify({
+              error: 'Skipped: runtime paused immediately after preview_order pending user confirmation.',
+              code: 'CONFIRMATION_TURN_REQUIRED',
+            }),
+          });
+        }
+        break;
+      }
     }
 
     // Hard stop after preview_order: ask LLM for a tool-less summary and return control to the user.

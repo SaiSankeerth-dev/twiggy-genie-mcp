@@ -13,6 +13,7 @@
     "start": "node dist/server/server/index.js",
     "test:mcp": "tsx scripts/test-mcp.ts",
     "test:llm": "tsx scripts/test-llm-boundaries.ts",
+    "test:recovery": "tsx scripts/test-recovery.ts",
     "eval": "tsx scripts/eval.ts"
   },
   "dependencies": {

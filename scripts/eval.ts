@@ -80,6 +80,7 @@ async function main() {
   let totalToolCalls = 0;
   const latencies: number[] = [];
   const failures: Array<{ id: number; text: string; reasons: string[] }> = [];
+  const modeCounts = { deterministic: 0, llm: 0 };
   let modeSeen = 'deterministic';
 
   console.log(`Running HTTP + MCP end-to-end evaluation across ${intents.length} intents against ${BASE}...\n`);
@@ -118,6 +119,8 @@ async function main() {
       refused_or_substituted: boolean;
     };
     modeSeen = res.mode || modeSeen;
+    if (res.mode === 'llm') modeCounts.llm++;
+    else modeCounts.deterministic++;
     totalToolCalls += (res.tool_calls || []).length;
 
     // 3. Independently inspect cart via real remote MCP tool view_cart
@@ -191,10 +194,12 @@ async function main() {
     transport: 'http+mcp',
     base_url: BASE,
     mode: modeSeen,
+    mode_counts: modeCounts,
     total_intents: intents.length,
     passed,
     failed: failures.length,
     task_success_rate: `${((passed / intents.length) * 100).toFixed(1)}%`,
+    failure_rate: `${((failures.length / intents.length) * 100).toFixed(1)}%`,
     constraint_violations: constraintViolations,
     avg_tool_calls: Number((totalToolCalls / intents.length).toFixed(2)),
     avg_latency_ms: Math.round(latencies.reduce((s, x) => s + x, 0) / latencies.length),
@@ -208,11 +213,11 @@ async function main() {
   fs.writeFileSync(path.join(PROJECT_ROOT, 'eval-results.json'), JSON.stringify(report, null, 2));
 
   console.log('=== HTTP + MCP EVAL REPORT ===');
-  console.log(`Task success:          ${passed}/${intents.length} (${report.task_success_rate})`);
+  console.log(`Task success:          ${passed}/${intents.length} (${report.task_success_rate}) | Failure rate: ${report.failure_rate}`);
   console.log(`Constraint violations: ${report.constraint_violations}`);
   console.log(`Avg tool calls:        ${report.avg_tool_calls}`);
   console.log(`Latency (avg/p50/p95/p99): ${report.avg_latency_ms}ms / ${report.p50_latency_ms}ms / ${report.p95_latency_ms}ms / ${report.p99_latency_ms}ms`);
-  console.log(`Agent mode:            ${report.mode}`);
+  console.log(`Mode counts:           deterministic=${modeCounts.deterministic}, llm=${modeCounts.llm}`);
   if (failures.length > 0) {
     console.log('\nFailures:');
     for (const f of failures) console.log(`  #${f.id} "${f.text}": ${f.reasons.join('; ')}`);

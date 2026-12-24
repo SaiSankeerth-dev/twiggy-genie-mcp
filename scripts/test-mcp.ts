@@ -382,7 +382,38 @@ async function main() {
   assert.equal(negRejected, true, 'Expected negative quantity via MCP add_to_cart to be rejected');
   console.log('✓ 22. MCP protocol initialize, notifications/initialized, invalid JSON-RPC method, and negative quantity Zod validation verified');
 
-  console.log('\nALL 22 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
+  // 23. Attack E (raw 1e309 numeric overflow) + idempotent lost-response order recovery
+  for (const method of ['POST', 'PATCH'] as const) {
+    const url =
+      method === 'POST' ? `${BASE}/api/cart/items` : `${BASE}/api/cart/items/${safeVegDish.id}`;
+    const rawBody =
+      method === 'POST'
+        ? `{"dish_id":"${safeVegDish.id}","quantity":1e309}`
+        : `{"quantity":1e309}`;
+    const r = await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: rawBody,
+    });
+    assert.equal(r.status, 400, `Expected 400 for raw 1e309 on ${method}, got ${r.status}`);
+  }
+  const replayDetails = replay.data.details as { order_id?: string } | null;
+  assert.equal(replayDetails?.order_id, orderId, 'Replay error must return original order_id for idempotent recovery');
+  const recRes = await fetch(
+    `${BASE}/api/orders/by-confirmation/${encodeURIComponent(hvPreview.data.confirmation_id)}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  assert.equal(recRes.status, 200);
+  const recJson = (await recRes.json()) as { order: { id: string } };
+  assert.equal(recJson.order.id, orderId);
+  const crossRecRes = await fetch(
+    `${BASE}/api/orders/by-confirmation/${encodeURIComponent(hvPreview.data.confirmation_id)}`,
+    { headers: { Authorization: `Bearer ${token2}` } }
+  );
+  assert.equal(crossRecRes.status, 404);
+  console.log('✓ 23. Raw 1e309 overflow rejected (POST/PATCH) & lost-response recovery verified (cross-user 404)');
+
+  console.log('\nALL 23 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
 }
 
 main().catch((err) => {

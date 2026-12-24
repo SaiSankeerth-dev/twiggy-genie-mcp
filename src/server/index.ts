@@ -19,6 +19,7 @@ import {
   cancelOrder,
   clearCart,
   getMenu,
+  getOrderByConfirmationId,
   getUserOrderPreferences,
   listOrders,
   orderEvents,
@@ -237,6 +238,14 @@ app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
 
 app.get('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ orders: listOrders(req.user!) });
+});
+
+app.get('/api/orders/by-confirmation/:confirmationId', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ order: getOrderByConfirmationId(req.user!, String(req.params.confirmationId)) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
 });
 
 app.get('/api/orders/:id', requireAuth, (req: AuthenticatedRequest, res) => {

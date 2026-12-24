@@ -34,7 +34,10 @@ jobs:
       - name: Run LLM execution boundary security tests (6 tests)
         run: npm run test:llm
 
-      - name: Run live HTTP + MCP eval harness (40 intents) and adversarial security suite (22 tests)
+      - name: Run restart durability & lost-response recovery tests (5 tests)
+        run: npm run test:recovery
+
+      - name: Run live HTTP + MCP eval harness (40 intents) and adversarial security suite (23 tests)
         env:
           PORT: 3000
           BASE_URL: http://127.0.0.1:3000

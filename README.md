@@ -117,7 +117,7 @@ Returns strictly (HTTP 200):
 
 ## Verification & Evals
 
-### Run Adversarial MCP Contract & Security Suite (22 Tests)
+### Run Adversarial MCP Contract & Security Suite (23 Tests)
 
 With the server running (`npm start`):
 
@@ -125,7 +125,7 @@ With the server running (`npm start`):
 npm run test:mcp
 ```
 
-Verified **22 / 22 passing** against `http://localhost:3000/mcp`:
+Verified **23 / 23 passing**:
 - Strict `POST /api/eval/token` response (`{ "token": "..." }`, HTTP 200)
 - `401` on unauthenticated `/mcp` and `401` on query-string `?token=` bypass attempts
 - All 8 exact MCP tool names exposed over Streamable HTTP
@@ -135,29 +135,25 @@ Verified **22 / 22 passing** against `http://localhost:3000/mcp`:
 - High-value `> ₹2,000` rejection of both blind `high_value_confirmed: true` AND self-asserted `confirmed_total` (`HIGH_VALUE_CONFIRMATION_REQUIRED`) until approved via `POST /api/orders/confirm-high-value`
 - Cross-user `confirmation_id` isolation (`CONFIRMATION_USER_MISMATCH`)
 - 20× concurrent double-spend race (`Promise.all` → exactly 1 succeeds, 19 blocked atomically)
-- Replay protection (`CONFIRMATION_ALREADY_USED`), `track_order`, and `cancel_order`
-- Strict integer quantity boundaries on REST `POST` & `PATCH` (`0`, `-1`, `0.5`, `1.5`, `1.9`, `51`, `1e100`, `null`, `'2'` → `400`)
+- Replay protection (`CONFIRMATION_ALREADY_USED` with `details.order_id`), `track_order`, and `cancel_order`
+- Strict integer quantity boundaries on REST `POST` & `PATCH` (`0`, `-1`, `0.5`, `1.5`, `1.9`, `51`, `1e100`, `1e309`, `null`, `'2'` → `400`)
 - Eggetarian & Jain+gluten diet/allergen matrix traps
 - High-value approval integrity: mismatched total (`409 HIGH_VALUE_TOTAL_MISMATCH`) and post-approval cart mutation (`CART_CHANGED`)
 - Cumulative cart quantity overflow (`45 + 10 > 50` rejected with `INVALID_QUANTITY`, no silent clamping) & diet mutation (`veg → jain` blocked with `PROFILE_CHANGED`)
-- MCP protocol lifecycle: `initialize` capability negotiation, unknown JSON-RPC method error, and negative quantity Zod validation
+- MCP protocol lifecycle: `initialize`, `notifications/initialized`, unknown JSON-RPC method error, and negative quantity Zod validation
+- Idempotent lost-response recovery (`GET /api/orders/by-confirmation/:confirmationId` returns exact `order_id`; cross-user returns `404`)
 
-### Run M6 HTTP + MCP End-to-End Eval Harness (40 Intents)
+### Separated Multi-Mode Verification Matrix
 
-```bash
-npm run eval
-```
+Each evaluation mode is reported separately so deterministic results are never confused with external LLM reasoning:
 
-Runs every intent over real HTTP (`POST /api/eval/token` → `POST /api/chat` → remote MCP `view_cart`). Latest measured run (`eval-results.json`):
-
-| Metric | Result |
-| --- | --- |
-| Transport | **Real HTTP + Remote MCP (`view_cart`)** |
-| Task success rate | **40 / 40 (100.0%)** |
-| Constraint violations (diet / allergen) | **0** |
-| Average tool calls / intent | **4.3** |
-| Latency (avg / p50 / p95 / p99) | **6 ms / 7 ms / 11 ms / 12 ms** |
-| Estimated LLM cost | **$0.0000** (set `GEMINI_API_KEY` or `OPENAI_API_KEY` for live LLM tool-calling mode) |
+| Mode | Command | Result | What It Proves |
+| --- | --- | --- | --- |
+| **Deterministic Planner (40 Intents)** | `npm run eval` | **40 / 40 (100.0%)**, `0` violations, `0.0%` failure rate, `6 ms / 7 ms / 11 ms / 12 ms` (avg/p50/p95/p99), `$0.0000` | End-to-end HTTP (`POST /api/eval/token` → `POST /api/chat` → remote MCP `view_cart`) on the 40 official intents |
+| **LLM Execution Boundaries (Mock Provider)** | `npm run test:llm` | **6 / 6 passed** | Same-turn `preview_order` hard stop (tool-less summary), parallel `[preview_order, place_order]` block, `replace_restaurant` omission preserves cart, LLM has zero `delivery_address` override authority, self-asserted high-value block, negated turn block |
+| **Live External LLM Provider** | Set `GEMINI_API_KEY` or `OPENAI_API_KEY` | *Not run in CI (no keys configured)* | Must be measured separately against a live API key in production |
+| **Remote MCP Adversarial Contract** | `npm run test:mcp` | **23 / 23 passed** | Auth, exact 8 tools, guardrails, 20× atomic race, `1e309`, protocol lifecycle, lost-response recovery |
+| **Restart Durability & Recovery** | `npm run test:recovery` | **5 / 5 passed** | Real `SIGKILL` + server restart preserves token/cart/confirmation, lost-response `order_id` recovery, cross-user `404`, and `rehydrateOrderSimulators()` advancement |
 
 **Eval failure found & fixed (39/40 → 40/40):** Intent #5 (`"order 10 paneer biryanis for the office"`, Pune, budget ₹400) originally failed the `> ₹2,000` high-value confirmation check because the dataset contains **0** dishes matching the exact phrase `"paneer biryani"` in Pune, causing the agent to fall back to an unrelated ₹100 dish (`Gulab Jamun (Combo)`, total ₹1,050). Adding ranked **token-overlap matching** (`bestFallbackScore` in `src/server/agent.ts`) selects the closest matching Pune veg paneer/biryani dish (`₹343–₹409` each, exceeding ₹2,000 for 10 units), cleanly triggering the high-value guardrail and raising eval performance to **40/40 (100.0%)**.
 
@@ -165,12 +161,13 @@ Runs every intent over real HTTP (`POST /api/eval/token` → `POST /api/chat` �
 
 ```text
 twiggy-genie-mcp/
-├── .github/workflows/ci.yml   # CI: typecheck, build, 40-intent eval, live /mcp tests
+├── .github/workflows/ci.yml   # CI: typecheck, build, test:llm, test:recovery, eval, test:mcp
 ├── data/                      # Official twiggy_genie_v1 catalog & 40 sample intents
 ├── scripts/
-│   ├── eval.ts                 # M6 40-intent HTTP + MCP eval harness (non-zero exit on failure)
+│   ├── eval.ts                 # M6 40-intent HTTP + MCP eval harness (mode counts, failure rate, p50/p95/p99)
 │   ├── test-llm-boundaries.ts  # 6-test LLM execution boundary suite (mock OpenAI-compat server)
-│   └── test-mcp.ts             # 22-test adversarial HTTP/MCP contract & security suite
+│   ├── test-mcp.ts             # 23-test adversarial HTTP/MCP contract & security suite
+│   └── test-recovery.ts        # 5-test SIGKILL restart durability & lost-response recovery suite
 ├── src/
 │   ├── server/
 │   │   ├── agent.ts           # Streaming Genie agent (multi-turn, Hinglish, high-value gate)
@@ -198,11 +195,12 @@ twiggy-genie-mcp/
 ## Verification Commands
 
 ```bash
-npm run typecheck   # Strict tsc check for web and server
-npm run build       # Vite frontend build + server TypeScript compile
-npm run test:llm    # 6-test LLM execution boundary suite (no API key required)
-npm run test:mcp    # 22-test adversarial HTTP/MCP suite (server running)
-npm run eval        # 40-intent HTTP + remote MCP eval harness (server running; non-zero exit on failure)
+npm run typecheck      # Strict tsc check for web and server
+npm run build          # Vite frontend build + server TypeScript compile
+npm run test:llm       # 6-test LLM execution boundary suite (no API key required)
+npm run test:recovery  # 5-test SIGKILL restart durability & lost-response recovery suite
+npm run test:mcp       # 23-test adversarial HTTP/MCP suite (server running)
+npm run eval           # 40-intent HTTP + remote MCP eval harness (server running; non-zero exit on failure)
 ```
 
 ## AI Usage Log

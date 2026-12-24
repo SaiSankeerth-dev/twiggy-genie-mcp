@@ -139,6 +139,7 @@ export function getDb(): DatabaseSync {
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL,
       used_at TEXT,
+      order_id TEXT,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
@@ -195,6 +196,7 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'users', 'profile_version', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'order_confirmations', 'profile_version', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'order_confirmations', 'high_value_approved_at', 'TEXT');
+  ensureColumn(db, 'order_confirmations', 'order_id', 'TEXT');
 
   seedDataset(db);
   seedDemoUser(db);

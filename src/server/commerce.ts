@@ -559,7 +559,12 @@ export function approveHighValueConfirmation(
     throw new CommerceError('This confirmation_id belongs to a different user.', 'CONFIRMATION_USER_MISMATCH', 403);
   }
   if (conf.used_at) {
-    throw new CommerceError('This confirmation_id has already been used.', 'CONFIRMATION_ALREADY_USED', 409);
+    throw new CommerceError(
+      'This confirmation_id has already been used.',
+      'CONFIRMATION_ALREADY_USED',
+      409,
+      conf.order_id ? { order_id: String(conf.order_id) } : undefined
+    );
   }
   if (new Date(String(conf.expires_at)).getTime() < Date.now()) {
     throw new CommerceError('This confirmation_id has expired.', 'CONFIRMATION_EXPIRED', 410);
@@ -615,7 +620,12 @@ export function placeOrder(
     throw new CommerceError('This confirmation_id belongs to a different user.', 'CONFIRMATION_USER_MISMATCH', 403);
   }
   if (conf.used_at) {
-    throw new CommerceError('This confirmation_id has already been used.', 'CONFIRMATION_ALREADY_USED', 409);
+    throw new CommerceError(
+      'This confirmation_id has already been used.',
+      'CONFIRMATION_ALREADY_USED',
+      409,
+      conf.order_id ? { order_id: String(conf.order_id) } : undefined
+    );
   }
   if (new Date(String(conf.expires_at)).getTime() < Date.now()) {
     throw new CommerceError('This confirmation_id has expired. Call preview_order again.', 'CONFIRMATION_EXPIRED', 410);
@@ -683,15 +693,19 @@ export function placeOrder(
   try {
     const consume = db
       .prepare(
-        'UPDATE order_confirmations SET used_at = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL AND expires_at >= ?'
+        'UPDATE order_confirmations SET used_at = ?, order_id = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL AND expires_at >= ?'
       )
-      .run(now, confId, liveUser.id, now);
+      .run(now, orderId, confId, liveUser.id, now);
     if (Number(consume.changes) !== 1) {
       db.exec('ROLLBACK');
+      const existingConf = db
+        .prepare('SELECT order_id FROM order_confirmations WHERE confirmation_id = ? AND user_id = ?')
+        .get(confId, liveUser.id) as { order_id?: string | null } | undefined;
       throw new CommerceError(
         'Confirmation already consumed or expired during concurrent placement.',
         'CONFIRMATION_ALREADY_USED',
-        409
+        409,
+        existingConf?.order_id ? { order_id: String(existingConf.order_id) } : undefined
       );
     }
 
@@ -754,6 +768,21 @@ function rowToOrder(row: Record<string, unknown>): OrderRecord {
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
   };
+}
+
+export function getOrderByConfirmationId(user: UserProfile, confirmationId: string): OrderRecord {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT order_id FROM order_confirmations WHERE confirmation_id = ? AND user_id = ?')
+    .get(confirmationId.trim(), user.id) as { order_id?: string | null } | undefined;
+  if (!row || !row.order_id) {
+    throw new CommerceError(
+      'No committed order found for this confirmation_id.',
+      'ORDER_NOT_FOUND',
+      404
+    );
+  }
+  return trackOrder(user, String(row.order_id));
 }
 
 export function trackOrder(user: UserProfile, orderId: string): OrderRecord {
