@@ -31,6 +31,9 @@ jobs:
       - name: Build frontend and server
         run: npm run build
 
+      - name: Run LLM execution boundary security tests (6 tests)
+        run: npm run test:llm
+
       - name: Run live HTTP + MCP eval harness (40 intents) and adversarial security suite (22 tests)
         env:
           PORT: 3000

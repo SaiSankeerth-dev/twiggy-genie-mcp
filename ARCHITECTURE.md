@@ -30,7 +30,11 @@ flowchart LR
    - **Prompt injection defense**: Restaurant descriptions are sanitized by `sanitizeUntrustedText()` and flagged with `injection_detected: true` plus an explicit `data_notice` separating catalog data from instructions.
 5. **Commerce API (`src/server/commerce.ts`)**: Haversine distance-based ETA (`prep_minutes + max(5, round(distance_km * 3.5 + 3))`), single-restaurant cart rules, GST (5%) & delivery fee (`₹29`, free above `₹499`), and an in-process order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) broadcasting over EventEmitter/SSE with startup timer recovery (`rehydrateOrderSimulators()`).
 6. **Remote MCP Server (`src/server/mcp.ts`)**: Built with `@modelcontextprotocol/sdk` using `StreamableHTTPServerTransport` at `/mcp`. Exposes the exact 8 tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) with typed Zod schemas.
-7. **Genie Agent (`src/server/agent.ts` + `src/server/llm.ts`)**: Executes the same domain tools with streaming SSE trace events (`tool_start`, `tool_end`, `delta`, `preview`, `order`, `done`). Runs a real multi-step OpenAI-compatible/Gemini tool-calling loop when `GEMINI_API_KEY` or `OPENAI_API_KEY` is configured, falling back cleanly to the deterministic planner when unset. Rejects generic `"yes"` on `> ₹2,000` orders and requires explicit total confirmation.
+7. **Genie Agent (`src/server/agent.ts` + `src/server/llm.ts`)**: Executes the same domain tools with streaming SSE trace events (`tool_start`, `tool_end`, `delta`, `preview`, `order`, `done`). Runs a real multi-step OpenAI-compatible/Gemini tool-calling loop when `GEMINI_API_KEY` or `OPENAI_API_KEY` is configured, falling back cleanly to the deterministic planner when unset. Enforces in code (not just prompts) that:
+   - `preview_order` immediately stops tool execution and returns control to the user via a tool-less summary turn — `place_order` cannot run in the same turn or batch (even in `[place_order, preview_order]` order).
+   - `add_to_cart` defaults `replace_restaurant` to `false` (`args.replace_restaurant === true`), never silently wiping a cart from another restaurant.
+   - `preview_order` ignores LLM-supplied `delivery_address` overrides unless the user's own message requested an address change, neutralizing paraphrased prompt injections.
+   - Negated/conditional replies and generic `"yes"` on `> ₹2,000` orders are blocked from placing orders.
 
 ## Why the `confirmation_id` Lives in Code
 

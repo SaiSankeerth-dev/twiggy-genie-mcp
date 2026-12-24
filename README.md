@@ -168,8 +168,9 @@ twiggy-genie-mcp/
 ├── .github/workflows/ci.yml   # CI: typecheck, build, 40-intent eval, live /mcp tests
 ├── data/                      # Official twiggy_genie_v1 catalog & 40 sample intents
 ├── scripts/
-│   ├── eval.ts                # M6 40-intent evaluation harness (non-zero exit on failure)
-│   └── test-mcp.ts            # Live /mcp contract & adversarial guardrail test suite
+│   ├── eval.ts                 # M6 40-intent HTTP + MCP eval harness (non-zero exit on failure)
+│   ├── test-llm-boundaries.ts  # 6-test LLM execution boundary suite (mock OpenAI-compat server)
+│   └── test-mcp.ts             # 22-test adversarial HTTP/MCP contract & security suite
 ├── src/
 │   ├── server/
 │   │   ├── agent.ts           # Streaming Genie agent (multi-turn, Hinglish, high-value gate)
@@ -199,6 +200,7 @@ twiggy-genie-mcp/
 ```bash
 npm run typecheck   # Strict tsc check for web and server
 npm run build       # Vite frontend build + server TypeScript compile
+npm run test:llm    # 6-test LLM execution boundary suite (no API key required)
 npm run test:mcp    # 22-test adversarial HTTP/MCP suite (server running)
 npm run eval        # 40-intent HTTP + remote MCP eval harness (server running; non-zero exit on failure)
 ```

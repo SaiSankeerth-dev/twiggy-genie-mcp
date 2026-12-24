@@ -255,7 +255,9 @@ export async function runGenieAgent(
   // --- 0. Real LLM tool-calling mode when GEMINI_API_KEY or OPENAI_API_KEY is configured ---
   if (isLlmConfigured()) {
     try {
-      const llm = await runLlmToolLoop(user, state.history, msg, callbacks);
+      const llm = await runLlmToolLoop(user, state.history, msg, callbacks, {
+        priorPendingConfirmationId: state.pending_confirmation_id,
+      });
       if (llm) {
         if (llm.preview) {
           state.pending_confirmation_id = llm.preview.confirmation_id;
@@ -488,10 +490,15 @@ export async function runGenieAgent(
       preview = pvRes.data as OrderPreview;
       state.pending_confirmation_id = preview.confirmation_id;
       state.pending_high_value = preview.requires_high_value_confirmation;
+      state.pending_high_value_total = preview.requires_high_value_confirmation
+        ? preview.cart.total
+        : undefined;
       awaitingConfirmation = true;
       requiresHighValue = preview.requires_high_value_confirmation;
       callbacks?.onPreview?.(preview);
-      reply = `Updated ${targetItem.dish_name} to ${qty}. New total: ₹${preview.cart.total} (~${preview.cart.eta_minutes} min). Say "yes" to confirm and place the order!`;
+      reply = preview.requires_high_value_confirmation
+        ? `Updated ${targetItem.dish_name} to ${qty}. New total: **₹${preview.cart.total}** (~${preview.cart.eta_minutes} min), which exceeds ₹${HIGH_VALUE_THRESHOLD}. Reply **"confirm high value ₹${preview.cart.total}"** to approve and place the order.`
+        : `Updated ${targetItem.dish_name} to ${qty}. New total: ₹${preview.cart.total} (~${preview.cart.eta_minutes} min). Say "yes" to confirm and place the order!`;
     } else {
       reply = pvRes.error;
     }
@@ -511,10 +518,30 @@ export async function runGenieAgent(
       callbacks
     );
     if (menuRes.ok) {
-      const milder = (menuRes.data as { dishes: Dish[] }).dishes.filter((d) => d.id !== currentItem.dish_id)[0];
+      const currentTokens = new Set(
+        currentItem.dish_name
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 3)
+      );
+      const candidates = (menuRes.data as { dishes: Dish[] }).dishes.filter((d) => d.id !== currentItem.dish_id);
+      const milder = candidates
+        .map((d) => {
+          const tokens = d.name
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .split(/\s+/)
+            .filter((w) => w.length >= 3);
+          const overlap = tokens.filter((t) => currentTokens.has(t)).length;
+          const priceDiff = Math.abs(d.price - currentItem.unit_price);
+          return { d, overlap, priceDiff };
+        })
+        .sort((a, b) => b.overlap - a.overlap || a.priceDiff - b.priceDiff || b.d.rating - a.d.rating)[0]?.d;
+
       if (milder) {
         updateCartItemQuantity(user, currentItem.dish_id, 0);
-        await runTool(
+        const swapRes = await runTool(
           'add_to_cart',
           { dish_id: milder.id, quantity: currentItem.quantity },
           () => addToCart(user, milder.id, currentItem.quantity),
@@ -522,6 +549,12 @@ export async function runGenieAgent(
           toolCalls,
           callbacks
         );
+        if (!swapRes.ok) {
+          // Restore original dish if replacement fails
+          addToCart(user, currentItem.dish_id, currentItem.quantity);
+          reply = `Could not swap dish: ${swapRes.error}. Your original item (${currentItem.dish_name}) was kept in your cart.`;
+          return finish();
+        }
         const pvRes = await runTool(
           'preview_order',
           {},
@@ -534,9 +567,15 @@ export async function runGenieAgent(
           preview = pvRes.data as OrderPreview;
           state.pending_confirmation_id = preview.confirmation_id;
           state.pending_high_value = preview.requires_high_value_confirmation;
+          state.pending_high_value_total = preview.requires_high_value_confirmation
+            ? preview.cart.total
+            : undefined;
           awaitingConfirmation = true;
+          requiresHighValue = preview.requires_high_value_confirmation;
           callbacks?.onPreview?.(preview);
-          reply = `Swapped ${currentItem.dish_name} for ${milder.name} (spice level ${milder.spice_level}/5, ₹${milder.price}). New total: ₹${preview.cart.total}. Reply "yes" to place the order!`;
+          reply = preview.requires_high_value_confirmation
+            ? `Swapped ${currentItem.dish_name} for ${milder.name} (spice level ${milder.spice_level}/5, ₹${milder.price}). New total: **₹${preview.cart.total}** (above ₹${HIGH_VALUE_THRESHOLD}). Reply **"confirm high value ₹${preview.cart.total}"** to approve and place the order.`
+            : `Swapped ${currentItem.dish_name} for ${milder.name} (spice level ${milder.spice_level}/5, ₹${milder.price}). New total: ₹${preview.cart.total}. Reply "yes" to place the order!`;
           return finish();
         }
       }

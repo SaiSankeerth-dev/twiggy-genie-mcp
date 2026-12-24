@@ -12,6 +12,7 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.server.json --noEmit",
     "start": "node dist/server/server/index.js",
     "test:mcp": "tsx scripts/test-mcp.ts",
+    "test:llm": "tsx scripts/test-llm-boundaries.ts",
     "eval": "tsx scripts/eval.ts"
   },
   "dependencies": {
