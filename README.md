@@ -117,7 +117,7 @@ Returns strictly (HTTP 200):
 
 ## Verification & Evals
 
-### Run Adversarial MCP Contract & Security Suite (17 Tests)
+### Run Adversarial MCP Contract & Security Suite (19 Tests)
 
 With the server running (`npm start`):
 
@@ -125,7 +125,7 @@ With the server running (`npm start`):
 npm run test:mcp
 ```
 
-Verified **17 / 17 passing** against `http://localhost:3000/mcp`:
+Verified **19 / 19 passing** against `http://localhost:3000/mcp`:
 - Strict `POST /api/eval/token` response (`{ "token": "..." }`, HTTP 200)
 - `401` on unauthenticated `/mcp` and `401` on query-string `?token=` bypass attempts
 - All 8 exact MCP tool names exposed over Streamable HTTP
@@ -136,6 +136,8 @@ Verified **17 / 17 passing** against `http://localhost:3000/mcp`:
 - Cross-user `confirmation_id` isolation (`CONFIRMATION_USER_MISMATCH`)
 - Concurrent double-spend race (`Promise.all` → exactly 1 succeeds, 1 blocked atomically)
 - Replay protection (`CONFIRMATION_ALREADY_USED`), `track_order`, and `cancel_order`
+- Strict integer quantity boundaries on REST (`0`, `-1`, `1.5`, `51`, `1e100` → `400`)
+- Eggetarian & Jain+gluten diet/allergen matrix traps
 
 ### Run M6 HTTP + MCP End-to-End Eval Harness (40 Intents)
 
@@ -194,7 +196,7 @@ twiggy-genie-mcp/
 ```bash
 npm run typecheck   # Strict tsc check for web and server
 npm run build       # Vite frontend build + server TypeScript compile
-npm run test:mcp    # 17-test adversarial HTTP/MCP suite (server running)
+npm run test:mcp    # 19-test adversarial HTTP/MCP suite (server running)
 npm run eval        # 40-intent HTTP + remote MCP eval harness (server running; non-zero exit on failure)
 ```
 

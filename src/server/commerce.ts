@@ -439,15 +439,18 @@ export function addToCart(
 
 export function updateCartItemQuantity(user: UserProfile, dishId: string, quantity: number): CartSummary {
   const db = getDb();
-  const qty = Math.floor(Number(quantity));
-  if (qty <= 0) {
+  const rawQty = Number(quantity);
+  if (!Number.isInteger(rawQty) || rawQty < 0 || rawQty > 50) {
+    throw new CommerceError('Quantity must be an integer between 0 and 50.', 'INVALID_QUANTITY', 400);
+  }
+  if (rawQty === 0) {
     db.prepare('DELETE FROM cart_items WHERE user_id = ? AND dish_id = ?').run(
       user.id,
       dishId.trim().toUpperCase()
     );
   } else {
     db.prepare('UPDATE cart_items SET quantity = ? WHERE user_id = ? AND dish_id = ?').run(
-      Math.min(50, qty),
+      rawQty,
       user.id,
       dishId.trim().toUpperCase()
     );
