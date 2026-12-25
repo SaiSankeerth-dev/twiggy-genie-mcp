@@ -206,7 +206,8 @@ async function runTool(
 export async function runGenieAgent(
   user: UserProfile,
   userMessage: string,
-  callbacks?: AgentCallbacks
+  callbacks?: AgentCallbacks,
+  options?: { canApproveHighValue?: boolean }
 ): Promise<AgentResult> {
   const msg = userMessage.trim();
   const low = msg.toLowerCase();
@@ -320,6 +321,13 @@ export async function runGenieAgent(
 
     const approvedTotal = isExplicitHighValueConfirm ? state.pending_high_value_total : undefined;
     if (isExplicitHighValueConfirm && approvedTotal != null) {
+      if (!options?.canApproveHighValue) {
+        requiresHighValue = true;
+        awaitingConfirmation = true;
+        refusedOrSubstituted = true;
+        reply = `High-value approval for **₹${approvedTotal}** requires an interactive logged-in web session with the HttpOnly approval cookie. MCP/eval tokens cannot self-approve orders above ₹${HIGH_VALUE_THRESHOLD}.`;
+        return finish();
+      }
       try {
         approveHighValueConfirmation(user, state.pending_confirmation_id, approvedTotal);
       } catch (err) {

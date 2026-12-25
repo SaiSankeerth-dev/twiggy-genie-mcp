@@ -230,8 +230,8 @@ async function main() {
   assert.equal(crossUser.data.code, 'CONFIRMATION_USER_MISMATCH');
   console.log('✓ 15. Cross-user confirmation_id blocked');
 
-  // Record independent server-side high-value approval before race test
-  const hvApproveRes = await fetch(`${BASE}/api/orders/confirm-high-value`, {
+  // MCP/eval tokens (scope='mcp') MUST NOT be able to call POST /api/orders/confirm-high-value
+  const mcpApproveBlocked = await fetch(`${BASE}/api/orders/confirm-high-value`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify({
@@ -239,13 +239,67 @@ async function main() {
       confirmed_total: hvPreview.data.cart.total,
     }),
   });
-  assert.equal(hvApproveRes.status, 200, 'Expected 200 from POST /api/orders/confirm-high-value');
+  assert.equal(mcpApproveBlocked.status, 403, 'MCP/eval token must be rejected from confirm-high-value with 403');
+  const mcpApproveJson = (await mcpApproveBlocked.json()) as { code?: string };
+  assert.equal(mcpApproveJson.code, 'HUMAN_APPROVAL_REQUIRED');
+
+  // Create separate interactive human web sessions (scope='web' + HttpOnly SameSite=Strict cookie)
+  const webSignup = await fetch(`${BASE}/api/auth/signup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: `human_${Date.now()}_${Math.random().toString(36).slice(2)}@twiggy.local`,
+      password: 'password123',
+      name: 'Human Approver',
+      city: 'Bengaluru',
+      diet: 'veg',
+      allergens: ['peanut'],
+    }),
+  });
+  assert.equal(webSignup.status, 201);
+  const webSetCookie = webSignup.headers.get('set-cookie') || '';
+  assert.ok(/twg_approval=/i.test(webSetCookie), 'Web signup must set HttpOnly twg_approval cookie');
+  assert.ok(/httponly/i.test(webSetCookie) && /samesite=strict/i.test(webSetCookie), 'Approval cookie must be HttpOnly; SameSite=Strict');
+  const webCookie = webSetCookie.split(';')[0];
+  const webBody = (await webSignup.json()) as { token: string; approvalToken?: string };
+  assert.equal(webBody.approvalToken, undefined, 'approvalToken must never be leaked in JSON response');
+  const webToken = webBody.token;
+
+  await callTool(webToken, 151, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 12 });
+  const webHvPreview = await callTool(webToken, 152, 'preview_order', {});
+  assert.equal(webHvPreview.data.requires_high_value_confirmation, true);
+
+  // Even a web Bearer token WITHOUT the HttpOnly cookie must be rejected
+  const webNoCookie = await fetch(`${BASE}/api/orders/confirm-high-value`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${webToken}` },
+    body: JSON.stringify({
+      confirmation_id: webHvPreview.data.confirmation_id,
+      confirmed_total: webHvPreview.data.cart.total,
+    }),
+  });
+  assert.equal(webNoCookie.status, 403, 'Web Bearer token without HttpOnly approval cookie must be rejected');
+
+  // Record independent server-side high-value approval using interactive web session + HttpOnly cookie
+  const hvApproveRes = await fetch(`${BASE}/api/orders/confirm-high-value`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${webToken}`,
+      Cookie: webCookie,
+    },
+    body: JSON.stringify({
+      confirmation_id: webHvPreview.data.confirmation_id,
+      confirmed_total: webHvPreview.data.cart.total,
+    }),
+  });
+  assert.equal(hvApproveRes.status, 200, 'Expected 200 from POST /api/orders/confirm-high-value with web session + HttpOnly cookie');
 
   // 16. 20x concurrent double-spend race on same confirmation_id -> exactly 1 succeeds, 19 blocked
   const raceResults = await Promise.all(
     Array.from({ length: 20 }, (_, i) =>
-      callTool(token, 100 + i, 'place_order', {
-        confirmation_id: hvPreview.data.confirmation_id,
+      callTool(webToken, 100 + i, 'place_order', {
+        confirmation_id: webHvPreview.data.confirmation_id,
       })
     )
   );
@@ -257,15 +311,15 @@ async function main() {
   console.log(`✓ 16. 20x concurrent double-spend prevented atomically (1 placed: ${orderId}, 19 blocked)`);
 
   // 17. Replay attack blocked + track_order + cancel_order
-  const replay = await callTool(token, 21, 'place_order', {
-    confirmation_id: hvPreview.data.confirmation_id,
+  const replay = await callTool(webToken, 21, 'place_order', {
+    confirmation_id: webHvPreview.data.confirmation_id,
   });
   assert.equal(replay.isError, true);
   assert.equal(replay.data.code, 'CONFIRMATION_ALREADY_USED');
 
-  const tracked = await callTool(token, 22, 'track_order', { order_id: orderId });
+  const tracked = await callTool(webToken, 22, 'track_order', { order_id: orderId });
   assert.equal(tracked.data.order.id, orderId);
-  const cancelled = await callTool(token, 23, 'cancel_order', { order_id: orderId });
+  const cancelled = await callTool(webToken, 23, 'cancel_order', { order_id: orderId });
   assert.equal(cancelled.data.order.status, 'CANCELLED');
   console.log('✓ 17. Replay blocked, track_order & cancel_order verified');
 
@@ -304,22 +358,22 @@ async function main() {
   console.log('✓ 19. Eggetarian & Jain+gluten allergen matrix verified');
 
   // 20. Independent high-value approval: mismatched total rejected; cart mutation after approval rejected
-  await callTool(token, 26, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 12 });
-  const hv2 = await callTool(token, 27, 'preview_order', {});
+  await callTool(webToken, 26, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 12 });
+  const hv2 = await callTool(webToken, 27, 'preview_order', {});
   const wrongTotalRes = await fetch(`${BASE}/api/orders/confirm-high-value`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${webToken}`, Cookie: webCookie },
     body: JSON.stringify({ confirmation_id: hv2.data.confirmation_id, confirmed_total: hv2.data.cart.total + 1 }),
   });
   assert.equal(wrongTotalRes.status, 409);
   const okApprovalRes = await fetch(`${BASE}/api/orders/confirm-high-value`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${webToken}`, Cookie: webCookie },
     body: JSON.stringify({ confirmation_id: hv2.data.confirmation_id, confirmed_total: hv2.data.cart.total }),
   });
   assert.equal(okApprovalRes.status, 200);
-  await callTool(token, 28, 'add_to_cart', { dish_id: sameRestDish2.id, quantity: 1 });
-  const mutatedAfterApproval = await callTool(token, 29, 'place_order', {
+  await callTool(webToken, 28, 'add_to_cart', { dish_id: sameRestDish2.id, quantity: 1 });
+  const mutatedAfterApproval = await callTool(webToken, 29, 'place_order', {
     confirmation_id: hv2.data.confirmation_id,
   });
   assert.equal(mutatedAfterApproval.isError, true);
@@ -400,14 +454,14 @@ async function main() {
   const replayDetails = replay.data.details as { order_id?: string } | null;
   assert.equal(replayDetails?.order_id, orderId, 'Replay error must return original order_id for idempotent recovery');
   const recRes = await fetch(
-    `${BASE}/api/orders/by-confirmation/${encodeURIComponent(hvPreview.data.confirmation_id)}`,
-    { headers: { Authorization: `Bearer ${token}` } }
+    `${BASE}/api/orders/by-confirmation/${encodeURIComponent(webHvPreview.data.confirmation_id)}`,
+    { headers: { Authorization: `Bearer ${webToken}` } }
   );
   assert.equal(recRes.status, 200);
   const recJson = (await recRes.json()) as { order: { id: string } };
   assert.equal(recJson.order.id, orderId);
   const crossRecRes = await fetch(
-    `${BASE}/api/orders/by-confirmation/${encodeURIComponent(hvPreview.data.confirmation_id)}`,
+    `${BASE}/api/orders/by-confirmation/${encodeURIComponent(webHvPreview.data.confirmation_id)}`,
     { headers: { Authorization: `Bearer ${token2}` } }
   );
   assert.equal(crossRecRes.status, 404);
@@ -494,7 +548,43 @@ async function main() {
   );
   console.log('✓ 25. delivery_address override ignored on both MCP & REST preview_order');
 
-  console.log('\nALL 25 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
+  // 26. Scoped human-approval boundary: cross-user web approval rejected & MCP token blocked in /api/chat
+  const web2Signup = await fetch(`${BASE}/api/auth/signup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: `human2_${Date.now()}_${Math.random().toString(36).slice(2)}@twiggy.local`,
+      password: 'password123',
+      city: 'Bengaluru',
+      diet: 'veg',
+    }),
+  });
+  const web2Cookie = (web2Signup.headers.get('set-cookie') || '').split(';')[0];
+  const { token: web2Token } = (await web2Signup.json()) as { token: string };
+  const crossApprove = await fetch(`${BASE}/api/orders/confirm-high-value`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${web2Token}`, Cookie: web2Cookie },
+    body: JSON.stringify({ confirmation_id: hv2.data.confirmation_id, confirmed_total: hv2.data.cart.total }),
+  });
+  assert.equal(crossApprove.status, 403);
+  const crossApproveJson = (await crossApprove.json()) as { code?: string };
+  assert.equal(crossApproveJson.code, 'CONFIRMATION_USER_MISMATCH');
+
+  const mcpChatToken = await createEvalToken({ diet: 'veg', allergens: [], city: 'Pune', budget: 400 });
+  await fetch(`${BASE}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpChatToken}` },
+    body: JSON.stringify({ message: 'order 10 paneer biryanis for the office', stream: false }),
+  });
+  const mcpChatConfirm = (await fetch(`${BASE}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpChatToken}` },
+    body: JSON.stringify({ message: 'confirm high value ₹4000', stream: false }),
+  }).then((r) => r.json())) as { order: unknown; requires_high_value_confirmation?: boolean };
+  assert.equal(mcpChatConfirm.order, null, 'MCP/eval token must not approve high-value orders via /api/chat');
+  console.log('✓ 26. Scoped human-approval boundary verified (MCP token, cookieless web token, cross-user web, and /api/chat all blocked)');
+
+  console.log('\nALL 26 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
 }
 
 main().catch((err) => {

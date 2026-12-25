@@ -7,8 +7,11 @@ import { getDb, PROJECT_ROOT, CITY_COORDS } from './db.js';
 import {
   type AuthenticatedRequest,
   createEvalUserAndToken,
+  hasValidHumanApproval,
   loginUser,
   requireAuth,
+  requireHumanApproval,
+  setApprovalCookie,
   signupUser,
   updateUserProfile,
 } from './auth.js';
@@ -93,7 +96,8 @@ app.delete('/mcp', (_req, res) => {
 // ==========================================
 app.post('/api/auth/signup', (req, res) => {
   try {
-    const result = signupUser(req.body || {});
+    const { approvalToken, ...result } = signupUser(req.body || {});
+    setApprovalCookie(req, res, approvalToken);
     res.status(201).json(result);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Signup failed' });
@@ -103,7 +107,8 @@ app.post('/api/auth/signup', (req, res) => {
 app.post('/api/auth/login', (req, res) => {
   try {
     const { email, password } = req.body || {};
-    const result = loginUser(String(email || ''), String(password || ''));
+    const { approvalToken, ...result } = loginUser(String(email || ''), String(password || ''));
+    setApprovalCookie(req, res, approvalToken);
     res.json(result);
   } catch (err) {
     res.status(401).json({ error: err instanceof Error ? err.message : 'Login failed' });
@@ -207,7 +212,7 @@ app.post('/api/orders/preview', requireAuth, (req: AuthenticatedRequest, res) =>
   }
 });
 
-app.post('/api/orders/confirm-high-value', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/orders/confirm-high-value', requireAuth, requireHumanApproval, (req: AuthenticatedRequest, res) => {
   try {
     const { confirmation_id, confirmed_total } = req.body || {};
     const approval = approveHighValueConfirmation(
@@ -298,9 +303,10 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
   }
 
   const wantsStream = req.headers.accept?.includes('text/event-stream') || req.body?.stream === true;
+  const canApproveHighValue = hasValidHumanApproval(req);
   if (!wantsStream) {
     try {
-      const result = await runGenieAgent(req.user!, message);
+      const result = await runGenieAgent(req.user!, message, undefined, { canApproveHighValue });
       res.json({
         ...result,
         cart: viewCart(req.user!),
@@ -327,7 +333,7 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
       onDelta: (text) => sendEvent('delta', { text }),
       onPreview: (p) => sendEvent('preview', p),
       onOrder: (o) => sendEvent('order', o),
-    });
+    }, { canApproveHighValue });
     sendEvent('done', {
       ...result,
       cart: viewCart(req.user!),

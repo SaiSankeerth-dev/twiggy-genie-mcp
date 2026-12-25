@@ -24,23 +24,45 @@ function rowToProfile(row: Record<string, unknown>): UserProfile {
   };
 }
 
-export function createSessionToken(userId: string, ttlDays = 30): string {
+export type SessionScope = 'web' | 'mcp';
+
+export const APPROVAL_COOKIE_NAME = 'twg_approval';
+
+export function createSession(
+  userId: string,
+  scope: SessionScope = 'mcp',
+  ttlDays = 30
+): { token: string; approvalToken: string | null } {
   const db = getDb();
   const token = `twg_${crypto.randomBytes(24).toString('base64url')}`;
+  const approvalToken = scope === 'web' ? crypto.randomBytes(24).toString('base64url') : null;
   const now = new Date();
   const expires = new Date(now.getTime() + ttlDays * 24 * 3600 * 1000);
   db.prepare(
-    'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)'
-  ).run(hashToken(token), userId, now.toISOString(), expires.toISOString());
-  return token;
+    'INSERT INTO sessions (token_hash, user_id, scope, approval_token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(
+    hashToken(token),
+    userId,
+    scope,
+    approvalToken ? hashToken(approvalToken) : null,
+    now.toISOString(),
+    expires.toISOString()
+  );
+  return { token, approvalToken };
 }
 
-export function getUserByToken(token: string | null | undefined): UserProfile | null {
+export function createSessionToken(userId: string, ttlDays = 30): string {
+  return createSession(userId, 'mcp', ttlDays).token;
+}
+
+export function getSessionByToken(
+  token: string | null | undefined
+): { user: UserProfile; scope: SessionScope; approvalTokenHash: string | null } | null {
   if (!token) return null;
   const db = getDb();
   const row = db
     .prepare(`
-      SELECT u.*, s.expires_at
+      SELECT u.*, s.expires_at, s.scope AS session_scope, s.approval_token_hash
       FROM sessions s
       JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ?
@@ -52,7 +74,16 @@ export function getUserByToken(token: string | null | undefined): UserProfile | 
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
     return null;
   }
-  return rowToProfile(row);
+  const scope: SessionScope = String(row.session_scope) === 'web' ? 'web' : 'mcp';
+  return {
+    user: rowToProfile(row),
+    scope,
+    approvalTokenHash: row.approval_token_hash ? String(row.approval_token_hash) : null,
+  };
+}
+
+export function getUserByToken(token: string | null | undefined): UserProfile | null {
+  return getSessionByToken(token)?.user ?? null;
 }
 
 export function getUserById(userId: string): UserProfile | null {
@@ -72,7 +103,7 @@ export function signupUser(input: {
   diet?: DietType;
   allergens?: string[];
   budget?: number;
-}): { user: UserProfile; token: string } {
+}): { user: UserProfile; token: string; approvalToken: string } {
   const db = getDb();
   const email = input.email.trim().toLowerCase();
   if (!email || !input.password || input.password.length < 6) {
@@ -110,11 +141,11 @@ export function signupUser(input: {
   );
 
   const user = getUserById(userId)!;
-  const token = createSessionToken(userId);
-  return { user, token };
+  const { token, approvalToken } = createSession(userId, 'web', 30);
+  return { user, token, approvalToken: approvalToken! };
 }
 
-export function loginUser(email: string, password: string): { user: UserProfile; token: string } {
+export function loginUser(email: string, password: string): { user: UserProfile; token: string; approvalToken: string } {
   const db = getDb();
   const row = db
     .prepare('SELECT * FROM users WHERE email = ?')
@@ -123,8 +154,8 @@ export function loginUser(email: string, password: string): { user: UserProfile;
     throw new Error('Invalid email or password.');
   }
   const user = rowToProfile(row);
-  const token = createSessionToken(user.id);
-  return { user, token };
+  const { token, approvalToken } = createSession(user.id, 'web', 30);
+  return { user, token, approvalToken: approvalToken! };
 }
 
 export function updateUserProfile(
@@ -213,7 +244,7 @@ export function createEvalUserAndToken(profile: {
   );
 
   const user = getUserById(id)!;
-  const token = createSessionToken(id, 7);
+  const { token } = createSession(id, 'mcp', 7);
   return { token, user };
 }
 
@@ -226,17 +257,72 @@ export function extractBearerToken(req: Request): string | null {
   return null;
 }
 
+export function extractCookie(req: Request, name: string): string | null {
+  const header = req.headers.cookie;
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) return decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return null;
+}
+
+export function setApprovalCookie(req: Request, res: Response, approvalToken: string): void {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const attrs = [
+    `${APPROVAL_COOKIE_NAME}=${encodeURIComponent(approvalToken)}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/api',
+    `Max-Age=${30 * 24 * 3600}`,
+  ];
+  if (isHttps) attrs.push('Secure');
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
 export interface AuthenticatedRequest extends Request {
   user?: UserProfile;
+  sessionScope?: SessionScope;
+  approvalTokenHash?: string | null;
 }
 
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
-  const user = getUserByToken(token);
-  if (!user) {
+  const session = getSessionByToken(token);
+  if (!session) {
     res.status(401).json({ error: 'Unauthorized. Provide a valid Bearer token.' });
     return;
   }
-  req.user = user;
+  req.user = session.user;
+  req.sessionScope = session.scope;
+  req.approvalTokenHash = session.approvalTokenHash;
+  next();
+}
+
+export function hasValidHumanApproval(req: AuthenticatedRequest): boolean {
+  if (req.sessionScope !== 'web' || !req.approvalTokenHash) return false;
+  const cookieVal = extractCookie(req, APPROVAL_COOKIE_NAME);
+  if (!cookieVal) return false;
+  const actual = Buffer.from(hashToken(cookieVal), 'hex');
+  const expected = Buffer.from(req.approvalTokenHash, 'hex');
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+export function requireHumanApproval(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  if (!hasValidHumanApproval(req)) {
+    res.status(403).json({
+      error:
+        'High-value order approval requires an interactive logged-in web session with the HttpOnly approval cookie. MCP and eval tokens cannot self-approve orders above ₹2,000.',
+      code: 'HUMAN_APPROVAL_REQUIRED',
+    });
+    return;
+  }
   next();
 }

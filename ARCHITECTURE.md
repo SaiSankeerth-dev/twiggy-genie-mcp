@@ -46,14 +46,14 @@ By enforcing `confirmation_id` in code inside `order_confirmations`:
 - Consumption runs atomically inside `BEGIN IMMEDIATE` via `UPDATE order_confirmations SET used_at = ?, order_id = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL AND expires_at >= ?`, verifying `changes === 1` to block concurrent double-spend races and permanently binding the confirmation to the committed `order_id`.
 - **Lost HTTP response recovery**: If the DB commits and the response drops, retrying `place_order` returns `CONFIRMATION_ALREADY_USED` with `details.order_id` (scoped to `user_id`), and `GET /api/orders/by-confirmation/:confirmationId` returns the exact committed order (returning `404` to any other user) without ever creating a duplicate.
 - Orders over `₹2,000` strictly require `high_value_approved_at` (set by `POST /api/orders/confirm-high-value` bound to `user_id`, `profile_version`, `confirmation_id`, and exact `total`). Self-asserted MCP flags are never accepted as proof of consent.
-- **Trust-boundary note**: `/mcp` itself cannot approve high-value orders. For automated evaluator compatibility, `POST /api/orders/confirm-high-value` accepts the authenticated user's Bearer token; in a consumer production deployment, that approval endpoint should additionally require a separate interactive human factor (e.g., HttpOnly web session, passkey/WebAuthn, or OTP) that an autonomous MCP client does not possess.
+- **Scoped human-approval boundary**: Sessions carry an explicit `scope` (`'web'` for password login/signup, `'mcp'` for `/api/eval/token` and legacy sessions). Interactive `web` login/signup also sets a separate `HttpOnly; SameSite=Strict` `twg_approval` cookie whose SHA-256 hash is stored in `sessions.approval_token_hash` (never returned in JSON). `POST /api/orders/confirm-high-value` and high-value chat approvals strictly require **both** `scope === 'web'` **and** the matching `HttpOnly` cookie (`403 HUMAN_APPROVAL_REQUIRED` otherwise) — so an MCP/eval token or stolen Bearer token alone cannot self-approve orders above `₹2,000`.
 
 This guarantees that even a fully compromised or jailbroken AI client **cannot** place an unauthorized, tampered, or stale order.
 
 ## Data Model
 
 - `users`: profile, hashed password, coordinates, `diet`, `allergens_json`, `budget`, `profile_version`, `is_eval`
-- `sessions`: `token_hash`, `user_id`, `expires_at`
+- `sessions`: `token_hash`, `user_id`, `scope` (`'web'` | `'mcp'`), `approval_token_hash`, `expires_at`
 - `restaurants`: `id` (`R001`–`R120`), metadata, `lat`/`lng`, `is_open`, `price_band`
 - `dishes`: `id` (`D0001`–`D3000`), `restaurant_id`, `veg_type`, `jain_friendly`, `spice_level`, `allergens_json`, `price`, `prep_minutes`
 - `cart_items`: `(user_id, dish_id)` composite PK, `quantity`
