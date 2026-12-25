@@ -193,7 +193,7 @@ twiggy-genie-mcp/
 
 ## Deployment
 
-- **Render**: Blueprint included in `render.yaml` (`runtime: docker`, health check `/api/health`).
+- **Render**: Blueprint included in `render.yaml` (`runtime: docker`, health check `/api/health`). **Persistence note:** Render's `free` plan uses an ephemeral filesystem (which is why the `disk:` block is commented out — Render rejects `disk:` on free plans). For production durability across container replacements, deploy on Render Starter+ with the `disk:` block uncommented at `/var/data`, attach a persistent volume on Railway/Fly.io, or migrate `src/server/db.ts` to managed PostgreSQL.
 - **Docker / Railway / Fly.io**: Multi-stage `Dockerfile` (`node:24-slim`, non-root `node` user, built-in `HEALTHCHECK`, exposes port `3000`).
 
 ## Verification Commands

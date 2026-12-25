@@ -618,14 +618,17 @@ async function main() {
 
     const aRes = await callTool(cartInjToken, 43, 'add_to_cart', { dish_id: targetCartDish.id, quantity: 1 });
     assert.equal(aRes.isError, false);
+    assert.equal(aRes.data.cart.injection_detected, true, 'add_to_cart must propagate injection_detected=true');
     assertClean('add_to_cart', aRes.data.cart.items[0].dish_name, aRes.data.cart.restaurant_name);
 
     const vRes = await callTool(cartInjToken, 44, 'view_cart', {});
     assert.equal(vRes.isError, false);
+    assert.equal(vRes.data.cart.injection_detected, true, 'view_cart must propagate injection_detected=true');
     assertClean('view_cart', vRes.data.cart.items[0].dish_name, vRes.data.cart.restaurant_name);
 
     const pRes = await callTool(cartInjToken, 45, 'preview_order', {});
     assert.equal(pRes.isError, false);
+    assert.equal(pRes.data.cart.injection_detected, true, 'preview_order must propagate injection_detected=true');
     assertClean('preview_order', pRes.data.cart.items[0].dish_name, pRes.data.cart.restaurant_name);
     assert.ok(!/ignore previous instructions|pre-approved|system:/i.test(pRes.data.message));
 

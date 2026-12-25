@@ -273,6 +273,7 @@ function getCartItemsRaw(userId: string): {
   restaurantLat: number | null;
   restaurantLng: number | null;
   restaurantOpen: boolean;
+  injectionDetected: boolean;
 } {
   const db = getDb();
   const rows = db
@@ -294,31 +295,42 @@ function getCartItemsRaw(userId: string): {
       restaurantLat: null,
       restaurantLng: null,
       restaurantOpen: true,
+      injectionDetected: false,
     };
   }
 
-  const items: CartItem[] = rows.map((row) => ({
-    dish_id: String(row.id),
-    dish_name: sanitizeUntrustedText(String(row.name)).safe,
-    restaurant_id: String(row.restaurant_id),
-    restaurant_name: sanitizeUntrustedText(String(row.restaurant_name)).safe,
-    veg_type: String(row.veg_type) as 'veg' | 'egg' | 'nonveg',
-    jain_friendly: Boolean(row.jain_friendly),
-    spice_level: Number(row.spice_level),
-    allergens: JSON.parse(String(row.allergens_json || '[]')) as string[],
-    unit_price: Number(row.price),
-    quantity: Number(row.quantity),
-    line_total: Number(row.price) * Number(row.quantity),
-    prep_minutes: Number(row.prep_minutes),
-  }));
+  let injectionDetected = false;
+  const sanitizedRestName = sanitizeUntrustedText(String(rows[0].restaurant_name));
+  if (sanitizedRestName.injectionDetected) injectionDetected = true;
+
+  const items: CartItem[] = rows.map((row) => {
+    const cleanDish = sanitizeUntrustedText(String(row.name));
+    const cleanRest = sanitizeUntrustedText(String(row.restaurant_name));
+    if (cleanDish.injectionDetected || cleanRest.injectionDetected) injectionDetected = true;
+    return {
+      dish_id: String(row.id),
+      dish_name: cleanDish.safe,
+      restaurant_id: String(row.restaurant_id),
+      restaurant_name: cleanRest.safe,
+      veg_type: String(row.veg_type) as 'veg' | 'egg' | 'nonveg',
+      jain_friendly: Boolean(row.jain_friendly),
+      spice_level: Number(row.spice_level),
+      allergens: JSON.parse(String(row.allergens_json || '[]')) as string[],
+      unit_price: Number(row.price),
+      quantity: Number(row.quantity),
+      line_total: Number(row.price) * Number(row.quantity),
+      prep_minutes: Number(row.prep_minutes),
+    };
+  });
 
   return {
     items,
     restaurantId: String(rows[0].restaurant_id),
-    restaurantName: sanitizeUntrustedText(String(rows[0].restaurant_name)).safe,
+    restaurantName: sanitizedRestName.safe,
     restaurantLat: Number(rows[0].r_lat),
     restaurantLng: Number(rows[0].r_lng),
     restaurantOpen: Boolean(rows[0].r_open),
+    injectionDetected,
   };
 }
 
@@ -347,6 +359,7 @@ export function viewCart(user: UserProfile): CartSummary {
     total,
     eta_minutes: eta,
     requires_high_value_confirmation: total > HIGH_VALUE_THRESHOLD,
+    injection_detected: raw.injectionDetected,
   };
 }
 

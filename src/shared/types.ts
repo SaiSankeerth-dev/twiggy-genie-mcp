@@ -85,6 +85,7 @@ export interface CartSummary {
   total: number;
   eta_minutes: number;
   requires_high_value_confirmation: boolean;
+  injection_detected?: boolean;
 }
 
 export interface OrderPreview {
