@@ -147,13 +147,11 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
   // 5. preview_order
   server.tool(
     'preview_order',
-    'Generate a preview of the current cart and issue a single-use, expiring confirmation_id (valid 10 minutes). Re-verifies diet, allergen, and open-restaurant guardrails. Required before calling place_order.',
-    {
-      delivery_address: z.string().optional().describe('Optional delivery address override (defaults to user profile address)'),
-    },
-    async (args) => {
+    'Generate a preview of the current cart at the authenticated user saved profile address and issue a single-use, expiring confirmation_id (valid 10 minutes). Address changes are only permitted via authenticated PATCH /api/profile. Re-verifies diet, allergen, and open-restaurant guardrails. Required before calling place_order.',
+    {},
+    async () => {
       try {
-        const preview = previewOrder(user, args.delivery_address);
+        const preview = previewOrder(user);
         return jsonContent(preview);
       } catch (err) {
         return errorContent(err);

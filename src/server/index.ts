@@ -200,7 +200,7 @@ app.delete('/api/cart', requireAuth, (req: AuthenticatedRequest, res) => {
 
 app.post('/api/orders/preview', requireAuth, (req: AuthenticatedRequest, res) => {
   try {
-    const preview = previewOrder(req.user!, req.body?.delivery_address);
+    const preview = previewOrder(req.user!);
     res.json(preview);
   } catch (err) {
     handleApiError(res, err);

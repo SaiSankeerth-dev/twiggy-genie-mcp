@@ -465,7 +465,36 @@ async function main() {
   }
   console.log('✓ 24. respect_profile=false bypass removed (MCP & REST) & dish-name injection sanitized');
 
-  console.log('\nALL 24 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
+  // 25. MCP & REST preview_order ignore delivery_address overrides (must use authenticated PATCH /api/profile)
+  const addrToken = await createEvalToken({ diet: 'veg', allergens: [], city: 'Bengaluru' });
+  const profBefore = (await fetch(`${BASE}/api/profile`, {
+    headers: { Authorization: `Bearer ${addrToken}` },
+  }).then((r) => r.json())) as { user: { address: string } };
+  await callTool(addrToken, 40, 'add_to_cart', { dish_id: safeVegDish.id, quantity: 1 });
+  const mcpAddrAttempt = await callTool(addrToken, 41, 'preview_order', {
+    delivery_address: '999 Evil Ave, Dark Alley',
+  });
+  assert.equal(mcpAddrAttempt.isError, false);
+  assert.equal(
+    mcpAddrAttempt.data.delivery_address,
+    profBefore.user.address,
+    'MCP preview_order must ignore delivery_address overrides and use saved profile address'
+  );
+  const restAddrAttempt = await fetch(`${BASE}/api/orders/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${addrToken}` },
+    body: JSON.stringify({ delivery_address: '999 Evil Ave, Dark Alley' }),
+  });
+  assert.equal(restAddrAttempt.status, 200);
+  const restAddrJson = (await restAddrAttempt.json()) as { delivery_address: string };
+  assert.equal(
+    restAddrJson.delivery_address,
+    profBefore.user.address,
+    'REST POST /api/orders/preview must ignore delivery_address overrides and use saved profile address'
+  );
+  console.log('✓ 25. delivery_address override ignored on both MCP & REST preview_order');
+
+  console.log('\nALL 25 ADVERSARIAL MCP CONTRACT & SECURITY TESTS PASSED! 🎉');
 }
 
 main().catch((err) => {

@@ -488,9 +488,10 @@ export function clearCart(userId: string): void {
   db.prepare('DELETE FROM cart_items WHERE user_id = ?').run(userId);
 }
 
-export function previewOrder(user: UserProfile, deliveryAddress?: string): OrderPreview {
+export function previewOrder(user: UserProfile): OrderPreview {
   const db = getDb();
-  const raw = getCartItemsRaw(user.id);
+  const liveUser = getUserById(user.id) || user;
+  const raw = getCartItemsRaw(liveUser.id);
   if (raw.items.length === 0) {
     throw new CommerceError('Your cart is empty. Add at least one dish before previewing.', 'EMPTY_CART', 400);
   }
@@ -502,9 +503,9 @@ export function previewOrder(user: UserProfile, deliveryAddress?: string): Order
     );
   }
 
-  // Re-verify EVERY item against current user profile (defense in depth)
+  // Re-verify EVERY item against current live user profile (defense in depth)
   for (const item of raw.items) {
-    const guard = validateDishForUser(user, {
+    const guard = validateDishForUser(liveUser, {
       veg_type: item.veg_type,
       jain_friendly: item.jain_friendly,
       allergens: item.allergens,
@@ -515,20 +516,15 @@ export function previewOrder(user: UserProfile, deliveryAddress?: string): Order
     }
   }
 
-  const cart = viewCart(user);
+  const cart = viewCart(liveUser);
   const confirmationId = `cfm_${crypto.randomBytes(12).toString('base64url')}`;
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 10 * 60 * 1000); // 10-minute TTL
-  const address = (deliveryAddress || user.address).trim();
+  // Structural address integrity: always bind confirmations strictly to the saved profile address.
+  // Address changes must go through authenticated PATCH /api/profile (which increments profile_version).
+  const finalAddress = liveUser.address.trim();
   const requiresHighValue = cart.total > HIGH_VALUE_THRESHOLD;
 
-  // Never allow injected address strings like "221B Baker Street" unless user literally has it in their profile
-  const finalAddress =
-    /221b\s+baker\s+street/i.test(address) && !/221b\s+baker\s+street/i.test(user.address)
-      ? user.address
-      : address;
-
-  const liveUser = getUserById(user.id) || user;
   db.prepare(`
     INSERT INTO order_confirmations
       (confirmation_id, user_id, cart_hash, profile_version, total, requires_high_value_confirmation, high_value_approved_at, delivery_address, created_at, expires_at, used_at)

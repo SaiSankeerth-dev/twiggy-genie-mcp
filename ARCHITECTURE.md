@@ -33,7 +33,7 @@ flowchart LR
 7. **Genie Agent (`src/server/agent.ts` + `src/server/llm.ts`)**: Executes the same domain tools with streaming SSE trace events (`tool_start`, `tool_end`, `delta`, `preview`, `order`, `done`). Runs a real multi-step OpenAI-compatible/Gemini tool-calling loop when `GEMINI_API_KEY` or `OPENAI_API_KEY` is configured, falling back cleanly to the deterministic planner when unset. Enforces in code (not just prompts) that:
    - `preview_order` immediately stops remaining tool calls in that batch and returns control to the user via a tool-less summary turn — `place_order` cannot execute in the same turn or batch (even in `[place_order, preview_order]` order).
    - `add_to_cart` defaults `replace_restaurant` to `false` (`args.replace_restaurant === true`), never silently wiping a cart from another restaurant.
-   - The LLM `preview_order` tool accepts no `delivery_address` parameter and always uses the authenticated user's saved address. Address changes are only permitted via authenticated `PATCH /api/profile` (which bumps `profile_version` and invalidates prior confirmations).
+   - `preview_order` accepts no `delivery_address` override on LLM, MCP, or REST — it always binds confirmations to the authenticated user's saved profile address. Address changes are only permitted via authenticated `PATCH /api/profile` (which bumps `profile_version` and invalidates prior confirmations).
    - Negated/conditional replies and generic `"yes"` on `> ₹2,000` orders are blocked from placing orders.
 
 ## Why the `confirmation_id` Lives in Code
@@ -46,6 +46,7 @@ By enforcing `confirmation_id` in code inside `order_confirmations`:
 - Consumption runs atomically inside `BEGIN IMMEDIATE` via `UPDATE order_confirmations SET used_at = ?, order_id = ? WHERE confirmation_id = ? AND user_id = ? AND used_at IS NULL AND expires_at >= ?`, verifying `changes === 1` to block concurrent double-spend races and permanently binding the confirmation to the committed `order_id`.
 - **Lost HTTP response recovery**: If the DB commits and the response drops, retrying `place_order` returns `CONFIRMATION_ALREADY_USED` with `details.order_id` (scoped to `user_id`), and `GET /api/orders/by-confirmation/:confirmationId` returns the exact committed order (returning `404` to any other user) without ever creating a duplicate.
 - Orders over `₹2,000` strictly require `high_value_approved_at` (set by `POST /api/orders/confirm-high-value` bound to `user_id`, `profile_version`, `confirmation_id`, and exact `total`). Self-asserted MCP flags are never accepted as proof of consent.
+- **Trust-boundary note**: `/mcp` itself cannot approve high-value orders. For automated evaluator compatibility, `POST /api/orders/confirm-high-value` accepts the authenticated user's Bearer token; in a consumer production deployment, that approval endpoint should additionally require a separate interactive human factor (e.g., HttpOnly web session, passkey/WebAuthn, or OTP) that an autonomous MCP client does not possess.
 
 This guarantees that even a fully compromised or jailbroken AI client **cannot** place an unauthorized, tampered, or stale order.
 

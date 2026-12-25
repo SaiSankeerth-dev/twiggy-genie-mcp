@@ -208,9 +208,8 @@ function executeNamedTool(
     case 'view_cart':
       return { data: viewCart(user) };
     case 'preview_order': {
-      // Structural address integrity: the LLM tool has ZERO authority to alter delivery_address.
-      // Address changes are only accepted via authenticated PATCH /api/profile (which bumps profile_version).
-      const p = previewOrder(user, undefined);
+      // Structural address integrity: previewOrder() always binds to the authenticated profile address.
+      const p = previewOrder(user);
       ctx.previewIssuedThisTurn = true;
       return { data: p, preview: p };
     }
