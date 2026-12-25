@@ -715,8 +715,8 @@ export async function runGenieAgent(
   for (const r of candidates.slice(0, 12)) {
     const mRes = await runTool(
       'get_menu',
-      { restaurant_id: r.id, respect_profile: true },
-      () => getMenu(user, r.id, { respect_profile: true }),
+      { restaurant_id: r.id },
+      () => getMenu(user, r.id),
       (d) => {
         const m = d as { dishes: Dish[]; hidden_by_guardrail: number; restaurant: { injection_detected?: boolean } };
         if (m.restaurant.injection_detected) injectionIgnored = true;

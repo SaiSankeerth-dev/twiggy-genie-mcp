@@ -151,9 +151,7 @@ app.get('/api/restaurants', requireAuth, (req: AuthenticatedRequest, res) => {
 
 app.get('/api/restaurants/:id/menu', requireAuth, (req: AuthenticatedRequest, res) => {
   try {
-    const menu = getMenu(req.user!, String(req.params.id), {
-      respect_profile: req.query.respect_profile !== 'false',
-    });
+    const menu = getMenu(req.user!, String(req.params.id));
     res.json(menu);
   } catch (err) {
     handleApiError(res, err);

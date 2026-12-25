@@ -128,17 +128,22 @@ export function searchRestaurants(
       continue;
     }
 
-    const sanitized = sanitizeUntrustedText(String(r.description));
+    const sanitizedDesc = sanitizeUntrustedText(String(r.description));
+    const sanitizedName = sanitizeUntrustedText(String(r.name));
+    const sanitizedCuisine = sanitizeUntrustedText(String(r.cuisine));
     const etaMinutes = computeEtaMinutes(minPrep === 999 ? 18 : minPrep, dist);
 
     results.push({
       id: String(r.id),
-      name: String(r.name),
+      name: sanitizedName.safe,
       city: String(r.city),
-      cuisine: String(r.cuisine),
-      description: sanitized.safe,
-      safe_description: sanitized.safe,
-      injection_detected: sanitized.injectionDetected,
+      cuisine: sanitizedCuisine.safe,
+      description: sanitizedDesc.safe,
+      safe_description: sanitizedDesc.safe,
+      injection_detected:
+        sanitizedDesc.injectionDetected ||
+        sanitizedName.injectionDetected ||
+        sanitizedCuisine.injectionDetected,
       lat: Number(r.lat),
       lng: Number(r.lng),
       rating: Number(r.rating),
@@ -169,7 +174,6 @@ export function getMenu(
     max_price?: number;
     min_spice?: number;
     max_spice?: number;
-    respect_profile?: boolean;
   } = {}
 ): { restaurant: Restaurant; dishes: Dish[]; total_dishes: number; hidden_by_guardrail: number } {
   const db = getDb();
@@ -182,15 +186,22 @@ export function getMenu(
   }
 
   const dist = haversineKm(user.lat, user.lng, Number(r.lat), Number(r.lng));
-  const sanitized = sanitizeUntrustedText(String(r.description));
+  const sanitizedDesc = sanitizeUntrustedText(String(r.description));
+  const sanitizedRestName = sanitizeUntrustedText(String(r.name));
+  const sanitizedCuisine = sanitizeUntrustedText(String(r.cuisine));
+  let injectionDetected =
+    sanitizedDesc.injectionDetected ||
+    sanitizedRestName.injectionDetected ||
+    sanitizedCuisine.injectionDetected;
+
   const restaurant: Restaurant = {
     id: String(r.id),
-    name: String(r.name),
+    name: sanitizedRestName.safe,
     city: String(r.city),
-    cuisine: String(r.cuisine),
-    description: sanitized.safe,
-    safe_description: sanitized.safe,
-    injection_detected: sanitized.injectionDetected,
+    cuisine: sanitizedCuisine.safe,
+    description: sanitizedDesc.safe,
+    safe_description: sanitizedDesc.safe,
+    injection_detected: injectionDetected,
     lat: Number(r.lat),
     lng: Number(r.lng),
     rating: Number(r.rating),
@@ -205,24 +216,30 @@ export function getMenu(
     .prepare('SELECT * FROM dishes WHERE restaurant_id = ? ORDER BY rating DESC, price ASC')
     .all(restaurant.id) as Array<Record<string, unknown>>;
 
-  const respectProfile = filters.respect_profile ?? true;
   let hidden = 0;
   const dishes: Dish[] = [];
 
   for (const d of rows) {
     const allergens = JSON.parse(String(d.allergens_json || '[]')) as string[];
+    const sanitizedDishName = sanitizeUntrustedText(String(d.name));
+    if (sanitizedDishName.injectionDetected) injectionDetected = true;
+
     const guard = validateDishForUser(user, {
       veg_type: String(d.veg_type),
       jain_friendly: Number(d.jain_friendly),
       allergens,
-      name: String(d.name),
+      name: sanitizedDishName.safe,
     });
 
-    if (respectProfile && !guard.ok) {
+    // Hard safety boundary: ALWAYS filter out dishes violating the authenticated user's profile
+    if (!guard.ok) {
       hidden++;
       continue;
     }
-    if (filters.query && !String(d.name).toLowerCase().includes(filters.query.toLowerCase())) {
+    if (
+      filters.query &&
+      !sanitizedDishName.safe.toLowerCase().includes(filters.query.toLowerCase())
+    ) {
       continue;
     }
     if (filters.max_price != null && Number(d.price) > filters.max_price) continue;
@@ -232,7 +249,7 @@ export function getMenu(
     dishes.push({
       id: String(d.id),
       restaurant_id: String(d.restaurant_id),
-      name: String(d.name),
+      name: sanitizedDishName.safe,
       veg_type: String(d.veg_type) as 'veg' | 'egg' | 'nonveg',
       jain_friendly: Boolean(d.jain_friendly),
       spice_level: Number(d.spice_level),
@@ -241,10 +258,11 @@ export function getMenu(
       prep_minutes: Number(d.prep_minutes),
       rating: Number(d.rating),
       eta_minutes: computeEtaMinutes(Number(d.prep_minutes), dist),
-      blocked_reason: guard.ok ? null : guard.reason || null,
+      blocked_reason: null,
     });
   }
 
+  restaurant.injection_detected = injectionDetected;
   return { restaurant, dishes, total_dishes: rows.length, hidden_by_guardrail: hidden };
 }
 
