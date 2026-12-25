@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { getDb } from './db.js';
 import { CommerceError } from './commerce.js';
+import { sanitizeUntrustedText } from './guardrails.js';
 import type { UserProfile } from '../shared/types.js';
 
 export interface GroupOrderRecord {
@@ -47,7 +48,7 @@ export function getGroupOrder(code: string): GroupOrderRecord {
     id: String(i.id),
     participant_name: String(i.participant_name),
     dish_id: String(i.dish_id),
-    dish_name: String(i.dish_name),
+    dish_name: sanitizeUntrustedText(String(i.dish_name)).safe,
     unit_price: Number(i.unit_price),
     quantity: Number(i.quantity),
   }));
@@ -85,7 +86,7 @@ export function addGroupOrderItem(
     g.id,
     (participantName || 'Guest').trim(),
     String(dish.id),
-    String(dish.name),
+    sanitizeUntrustedText(String(dish.name)).safe,
     Number(dish.price),
     Math.max(1, Math.min(20, Math.floor(quantity))),
     new Date().toISOString()

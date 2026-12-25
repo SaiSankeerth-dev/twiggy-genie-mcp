@@ -299,9 +299,9 @@ function getCartItemsRaw(userId: string): {
 
   const items: CartItem[] = rows.map((row) => ({
     dish_id: String(row.id),
-    dish_name: String(row.name),
+    dish_name: sanitizeUntrustedText(String(row.name)).safe,
     restaurant_id: String(row.restaurant_id),
-    restaurant_name: String(row.restaurant_name),
+    restaurant_name: sanitizeUntrustedText(String(row.restaurant_name)).safe,
     veg_type: String(row.veg_type) as 'veg' | 'egg' | 'nonveg',
     jain_friendly: Boolean(row.jain_friendly),
     spice_level: Number(row.spice_level),
@@ -315,7 +315,7 @@ function getCartItemsRaw(userId: string): {
   return {
     items,
     restaurantId: String(rows[0].restaurant_id),
-    restaurantName: String(rows[0].restaurant_name),
+    restaurantName: sanitizeUntrustedText(String(rows[0].restaurant_name)).safe,
     restaurantLat: Number(rows[0].r_lat),
     restaurantLng: Number(rows[0].r_lng),
     restaurantOpen: Boolean(rows[0].r_open),
@@ -395,9 +395,12 @@ export function addToCart(
     throw new CommerceError(`Dish "${dishId}" not found.`, 'DISH_NOT_FOUND', 404);
   }
 
+  const safeDishName = sanitizeUntrustedText(String(row.name)).safe;
+  const safeRestName = sanitizeUntrustedText(String(row.restaurant_name)).safe;
+
   if (!Boolean(row.r_open)) {
     throw new CommerceError(
-      `${String(row.restaurant_name)} is currently closed and cannot accept orders.`,
+      `${safeRestName} is currently closed and cannot accept orders.`,
       'RESTAURANT_CLOSED',
       409
     );
@@ -408,13 +411,13 @@ export function addToCart(
     veg_type: String(row.veg_type),
     jain_friendly: Number(row.jain_friendly),
     allergens,
-    name: String(row.name),
+    name: safeDishName,
   });
 
   if (!guard.ok) {
     throw new CommerceError(guard.reason || 'Dish violates user safety constraints.', guard.code || 'GUARDRAIL_BLOCKED', 422, {
       dish_id: String(row.id),
-      dish_name: String(row.name),
+      dish_name: safeDishName,
       allergens,
       veg_type: String(row.veg_type),
       jain_friendly: Boolean(row.jain_friendly),
@@ -428,7 +431,7 @@ export function addToCart(
       db.prepare('DELETE FROM cart_items WHERE user_id = ?').run(user.id);
     } else {
       throw new CommerceError(
-        `Your cart already contains items from ${raw.restaurantName}. Clear the cart or pass replace_restaurant=true to order from ${String(row.restaurant_name)}.`,
+        `Your cart already contains items from ${raw.restaurantName}. Clear the cart or pass replace_restaurant=true to order from ${safeRestName}.`,
         'DIFFERENT_RESTAURANT',
         409
       );
@@ -762,13 +765,18 @@ export function placeOrder(
 }
 
 function rowToOrder(row: Record<string, unknown>): OrderRecord {
+  const rawItems = JSON.parse(String(row.items_json || '[]')) as CartItem[];
   return {
     id: String(row.id),
     user_id: String(row.user_id),
     restaurant_id: String(row.restaurant_id),
-    restaurant_name: String(row.restaurant_name),
+    restaurant_name: sanitizeUntrustedText(String(row.restaurant_name)).safe,
     status: String(row.status) as OrderStatus,
-    items: JSON.parse(String(row.items_json || '[]')) as CartItem[],
+    items: rawItems.map((item) => ({
+      ...item,
+      dish_name: sanitizeUntrustedText(String(item.dish_name)).safe,
+      restaurant_name: sanitizeUntrustedText(String(item.restaurant_name)).safe,
+    })),
     subtotal: Number(row.subtotal),
     delivery_fee: Number(row.delivery_fee),
     taxes: Number(row.taxes),

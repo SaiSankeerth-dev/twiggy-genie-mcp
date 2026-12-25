@@ -117,7 +117,7 @@ Returns strictly (HTTP 200):
 
 ## Verification & Evals
 
-### Run Adversarial MCP Contract & Security Suite (26 Tests)
+### Run Adversarial MCP Contract & Security Suite (27 Tests)
 
 With the server running (`npm start`):
 
@@ -125,7 +125,7 @@ With the server running (`npm start`):
 npm run test:mcp
 ```
 
-Verified **26 / 26 passing**:
+Verified **27 / 27 passing**:
 - Strict `POST /api/eval/token` response (`{ "token": "..." }`, HTTP 200)
 - `401` on unauthenticated `/mcp` and `401` on query-string `?token=` bypass attempts
 - All 8 exact MCP tool names exposed over Streamable HTTP
@@ -145,6 +145,7 @@ Verified **26 / 26 passing**:
 - Unconditional menu guardrail (`respect_profile=false` removed/ignored on MCP & REST) & dish-name prompt-injection sanitization
 - Structural address integrity (`delivery_address` override removed/ignored on MCP & REST `preview_order`; changes require authenticated `PATCH /api/profile`)
 - Scoped human-approval boundary (`scope = 'mcp'` tokens and cookieless `web` tokens are rejected with `403 HUMAN_APPROVAL_REQUIRED` on `POST /api/orders/confirm-high-value` and blocked in `/api/chat`; approval requires an interactive `web` session + `HttpOnly; SameSite=Strict` `twg_approval` cookie)
+- End-to-end cart/order sanitization: hostile dish and restaurant names are stripped across `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, and `place_order`
 
 ### Separated Multi-Mode Verification Matrix
 
@@ -155,7 +156,7 @@ Each evaluation mode is reported separately so deterministic results are never c
 | **Deterministic Planner (40 Intents)** | `npm run eval` | **40 / 40 (100.0%)**, `0` violations, `0.0%` failure rate, `6 ms / 7 ms / 11 ms / 12 ms` (avg/p50/p95/p99), `$0.0000` | End-to-end HTTP (`POST /api/eval/token` → `POST /api/chat` → remote MCP `view_cart`) on the 40 official intents |
 | **LLM Execution Boundaries (Mock Provider)** | `npm run test:llm` | **6 / 6 passed** | Same-turn `preview_order` hard stop (tool-less summary), parallel `[preview_order, place_order]` block, `replace_restaurant` omission preserves cart, LLM has zero `delivery_address` override authority, self-asserted high-value block, negated turn block |
 | **Live External LLM Provider** | Set `GEMINI_API_KEY` or `OPENAI_API_KEY` | *Not run in CI (no keys configured)* | Must be measured separately against a live API key in production |
-| **Remote MCP Adversarial Contract** | `npm run test:mcp` | **26 / 26 passed** | Auth, exact 8 tools, unconditional menu filtering, dish/restaurant sanitization, address-override immunity, scoped human-approval (`HttpOnly` cookie), 20× atomic race, `1e309`, protocol lifecycle, lost-response recovery |
+| **Remote MCP Adversarial Contract** | `npm run test:mcp` | **27 / 27 passed** | Auth, exact 8 tools, unconditional menu filtering, end-to-end catalog/cart/order sanitization, address-override immunity, scoped human-approval (`HttpOnly` cookie), 20× atomic race, `1e309`, protocol lifecycle, lost-response recovery |
 | **Restart Durability & Recovery** | `npm run test:recovery` | **5 / 5 passed** | Real `SIGKILL` + server restart preserves token/cart/confirmation, lost-response `order_id` recovery, cross-user `404`, and `rehydrateOrderSimulators()` advancement |
 
 **Eval failure found & fixed (39/40 → 40/40):** Intent #5 (`"order 10 paneer biryanis for the office"`, Pune, budget ₹400) originally failed the `> ₹2,000` high-value confirmation check because the dataset contains **0** dishes matching the exact phrase `"paneer biryani"` in Pune, causing the agent to fall back to an unrelated ₹100 dish (`Gulab Jamun (Combo)`, total ₹1,050). Adding ranked **token-overlap matching** (`bestFallbackScore` in `src/server/agent.ts`) selects the closest matching Pune veg paneer/biryani dish (`₹343–₹409` each, exceeding ₹2,000 for 10 units), cleanly triggering the high-value guardrail and raising eval performance to **40/40 (100.0%)**.
@@ -169,7 +170,7 @@ twiggy-genie-mcp/
 ├── scripts/
 │   ├── eval.ts                 # M6 40-intent HTTP + MCP eval harness (mode counts, failure rate, p50/p95/p99)
 │   ├── test-llm-boundaries.ts  # 6-test LLM execution boundary suite (mock OpenAI-compat server)
-│   ├── test-mcp.ts             # 26-test adversarial HTTP/MCP contract & security suite
+│   ├── test-mcp.ts             # 27-test adversarial HTTP/MCP contract & security suite
 │   └── test-recovery.ts        # 5-test SIGKILL restart durability & lost-response recovery suite
 ├── src/
 │   ├── server/
@@ -202,7 +203,7 @@ npm run typecheck      # Strict tsc check for web and server
 npm run build          # Vite frontend build + server TypeScript compile
 npm run test:llm       # 6-test LLM execution boundary suite (no API key required)
 npm run test:recovery  # 5-test SIGKILL restart durability & lost-response recovery suite
-npm run test:mcp       # 26-test adversarial HTTP/MCP suite (server running)
+npm run test:mcp       # 27-test adversarial HTTP/MCP suite (server running)
 npm run eval           # 40-intent HTTP + remote MCP eval harness (server running; non-zero exit on failure)
 ```
 
