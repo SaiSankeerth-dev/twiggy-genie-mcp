@@ -7,6 +7,10 @@
 
 Twiggy Genie exposes Twiggy's food delivery catalog (120 restaurants, 3,000 dishes across 6 Indian cities), cart, orders, and hard safety guardrails over a **remote Streamable HTTP MCP server (`/mcp`)**, a **Commerce REST API (`/api/*`)**, and **Genie**, a streaming React web agent that uses the same tools.
 
+- **Live Web App:** https://twiggy-genie-mcp-puce.vercel.app
+- **Live MCP Endpoint:** `https://twiggy-genie-mcp-puce.vercel.app/mcp`
+- **Health Check:** https://twiggy-genie-mcp-puce.vercel.app/api/health
+
 ## Features & Status
 
 | Requirement | Status | Implementation |
@@ -95,7 +99,7 @@ Returns strictly (HTTP 200):
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "https://<your-deployed-url>/mcp",
+      "url": "https://twiggy-genie-mcp-puce.vercel.app/mcp",
       "headers": {
         "Authorization": "Bearer twg_<your-token>"
       }
@@ -193,6 +197,7 @@ twiggy-genie-mcp/
 
 ## Deployment
 
+- **Vercel (Live):** Deployed via `vercel.json` + `api/index.ts` (Fluid Compute, Node.js 26, `ssoProtection` set to `preview` only so production `/` and `/mcp` are publicly reachable). **Storage caveat:** On Vercel serverless, `src/server/db.ts` uses `/tmp/twiggy.db` when `DATABASE_PATH` is unset — Fluid Compute reuses warm instances, so single-instance flows work, but cold starts/concurrent scale-out/redeploys reset ephemeral `/tmp` state (for durable multi-instance persistence until 31 Jan, connect a Marketplace DB such as Neon Postgres, Supabase, or Turso, or deploy via Docker/Render Starter+ with a persistent `/var/data` volume).
 - **Render**: Blueprint included in `render.yaml` (`runtime: docker`, health check `/api/health`). **Persistence note:** Render's `free` plan uses an ephemeral filesystem (which is why the `disk:` block is commented out — Render rejects `disk:` on free plans). For production durability across container replacements, deploy on Render Starter+ with the `disk:` block uncommented at `/var/data`, attach a persistent volume on Railway/Fly.io, or migrate `src/server/db.ts` to managed PostgreSQL.
 - **Docker / Railway / Fly.io**: Multi-stage `Dockerfile` (`node:24-slim`, non-root `node` user, built-in `HEALTHCHECK`, exposes port `3000`).
 
