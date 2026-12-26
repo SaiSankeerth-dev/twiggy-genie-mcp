@@ -3,7 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
-import { initDb, PROJECT_ROOT, CITY_COORDS } from './db.js';
+import { initDb, isRemoteDb, PROJECT_ROOT, CITY_COORDS } from './db.js';
 import {
   type AuthenticatedRequest,
   clearApprovalCookie,
@@ -139,6 +139,7 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     service: 'twiggy-genie',
     mcp_endpoint: '/mcp',
+    storage: isRemoteDb() ? 'turso' : process.env.VERCEL ? 'ephemeral-tmp' : 'sqlite-local',
     cities: Object.keys(CITY_COORDS),
     timestamp: new Date().toISOString(),
   });

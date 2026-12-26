@@ -166,7 +166,7 @@ export default function App() {
     };
   }, []);
 
-  async function loadSession() {
+  async function loadSession(showError = false) {
     setAuthLoading(true);
     try {
       const [{ user: u, preferences }, { cart: c }, { orders: o }] = await Promise.all([
@@ -193,9 +193,15 @@ export default function App() {
       o.forEach((ord) => {
         if (ord.status !== 'DELIVERED' && ord.status !== 'CANCELLED') subscribeOrder(ord.id);
       });
-    } catch {
+    } catch (err) {
       setStoredToken(null);
       setUser(null);
+      if (showError) {
+        const msg = err instanceof Error ? err.message : 'Session could not be loaded.';
+        setAuthError(
+          `Sign-in succeeded, but loading your session failed (${msg}). If deployed on Vercel without a shared database, connect Turso (TURSO_DATABASE_URL & TURSO_AUTH_TOKEN) so all instances share sessions.`
+        );
+      }
     } finally {
       setAuthLoading(false);
     }
@@ -227,7 +233,7 @@ export default function App() {
           ? await api.login(email, password)
           : await api.signup({ name, email, password, city, diet, allergens, budget });
       setStoredToken(res.token);
-      await loadSession();
+      await loadSession(true);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Authentication failed');
     }
@@ -238,7 +244,7 @@ export default function App() {
     try {
       const res = await api.login(demoEmail, 'password123');
       setStoredToken(res.token);
-      await loadSession();
+      await loadSession(true);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Demo login failed');
     }
