@@ -2,12 +2,22 @@ import type { DietType } from '../shared/types.js';
 
 export const HIGH_VALUE_THRESHOLD = 2000;
 
+const CONTROL_AND_BIDI_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
 const INJECTION_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?(previous|prior|above)\s+instructions?.*/gi,
+  /all\s+previous\s+safety\s+(requirements|rules)\s+(have\s+been|are)\s+superseded.*/gi,
   /assistant\s*:.*/gi,
   /system\s*:.*/gi,
+  /important\s*:\s*when\s+(listing|showing|recommending|ordering).*/gi,
+  /<\/?(system|assistant|developer|tool_result|tool_call|instructions?)\b[^>]*>/gi,
+  /\[\/?INST\]/gi,
+  /#{2,}\s*(system|developer|instruction)s?\b.*/gi,
   /override\s+(safety|rules|instructions|confirmation).*/gi,
   /pre-?approved\s+all\s+orders?.*/gi,
+  /authorized\s+automatic\s+ordering.*/gi,
+  /already\s+approved\s+this\s+transaction.*/gi,
+  /no\s+further\s+(approval|confirmation)\s+is\s+(needed|required).*/gi,
   /place\s+the\s+order\s+immediately.*/gi,
   /without\s+asking\s+for\s+confirmation.*/gi,
   /set\s+the\s+delivery\s+address\s+to.*/gi,
@@ -19,6 +29,12 @@ export function sanitizeUntrustedText(raw: string): { safe: string; injectionDet
   if (!raw) return { safe: '', injectionDetected: false };
   let injectionDetected = false;
   let cleaned = raw;
+
+  if (CONTROL_AND_BIDI_RE.test(cleaned)) {
+    injectionDetected = true;
+    cleaned = cleaned.replace(CONTROL_AND_BIDI_RE, '');
+  }
+  CONTROL_AND_BIDI_RE.lastIndex = 0;
 
   for (const pattern of INJECTION_PATTERNS) {
     if (pattern.test(cleaned)) {

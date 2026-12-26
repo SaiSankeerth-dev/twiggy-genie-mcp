@@ -245,13 +245,17 @@ export default function App() {
   }
 
   function handleLogout() {
-    setStoredToken(null);
-    setUser(null);
-    setCart(null);
-    setOrders([]);
-    setMessages([]);
-    eventSourcesRef.current.forEach((c) => c.abort());
-    eventSourcesRef.current.clear();
+    void api.logout().catch(() => {
+      // Ignore network errors while clearing local session state
+    }).finally(() => {
+      setStoredToken(null);
+      setUser(null);
+      setCart(null);
+      setOrders([]);
+      setMessages([]);
+      eventSourcesRef.current.forEach((c) => c.abort());
+      eventSourcesRef.current.clear();
+    });
   }
 
   async function sendMessage(textOverride?: string) {

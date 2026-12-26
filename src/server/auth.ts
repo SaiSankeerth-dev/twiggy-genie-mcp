@@ -11,6 +11,43 @@ import {
 } from './db.js';
 import type { DietType, UserProfile } from '../shared/types.js';
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_EMAIL_LEN = 254;
+const MAX_PASSWORD_LEN = 128;
+const MAX_NAME_LEN = 100;
+const MAX_ADDRESS_LEN = 300;
+const MAX_ALLERGENS = 20;
+const MAX_ALLERGEN_LEN = 40;
+const DUMMY_PASSWORD_HASH = hashPassword(crypto.randomBytes(16).toString('hex'));
+
+function normalizeAllergensInput(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .slice(0, MAX_ALLERGENS)
+        .filter((a): a is string => typeof a === 'string')
+        .map((a) => a.trim().toLowerCase().slice(0, MAX_ALLERGEN_LEN))
+        .filter(Boolean)
+    )
+  );
+}
+
+function normalizeBudgetInput(raw: unknown, min: number, fallback: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(100000, Math.max(min, Math.round(n)));
+}
+
+function isSecureRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return proto === 'https';
+}
+
 function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
@@ -90,6 +127,11 @@ export async function getSessionByToken(
   };
 }
 
+export async function revokeSession(token: string | null | undefined): Promise<void> {
+  if (!token) return;
+  await dbRun('DELETE FROM sessions WHERE token_hash = ?', [hashToken(token)]);
+}
+
 export async function getUserByToken(token: string | null | undefined): Promise<UserProfile | null> {
   return (await getSessionByToken(token))?.user ?? null;
 }
@@ -109,22 +151,33 @@ export async function signupUser(input: {
   allergens?: string[];
   budget?: number;
 }): Promise<{ user: UserProfile; token: string; approvalToken: string }> {
-  const email = input.email.trim().toLowerCase();
-  if (!email || !input.password || input.password.length < 6) {
-    throw new Error('Valid email and password (min 6 chars) are required.');
+  const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
+  const password = typeof input.password === 'string' ? input.password : '';
+  if (
+    !email ||
+    email.length > MAX_EMAIL_LEN ||
+    !EMAIL_RE.test(email) ||
+    password.length < 6 ||
+    password.length > MAX_PASSWORD_LEN
+  ) {
+    throw new Error('Valid email and password (6-128 chars) are required.');
   }
   const existing = await dbGet('SELECT id FROM users WHERE email = ?', [email]);
   if (existing) {
     throw new Error('An account with that email already exists.');
   }
 
-  const city = normalizeCity(input.city);
+  const city = normalizeCity(typeof input.city === 'string' ? input.city : undefined);
   const coords = CITY_COORDS[city];
   const userId = `U_${crypto.randomBytes(6).toString('hex')}`;
   const now = new Date().toISOString();
-  const allergens = Array.isArray(input.allergens)
-    ? Array.from(new Set(input.allergens.map((a) => String(a).trim().toLowerCase()).filter(Boolean)))
-    : [];
+  const allergens = normalizeAllergensInput(input.allergens);
+  const safeName = (typeof input.name === 'string' ? input.name : email.split('@')[0])
+    .trim()
+    .slice(0, MAX_NAME_LEN) || email.split('@')[0];
+  const safeAddress = (typeof input.address === 'string' ? input.address : coords.defaultAddress)
+    .trim()
+    .slice(0, MAX_ADDRESS_LEN) || coords.defaultAddress;
 
   await dbRun(
     `
@@ -134,15 +187,15 @@ export async function signupUser(input: {
     [
       userId,
       email,
-      hashPassword(input.password),
-      (input.name || email.split('@')[0]).trim(),
+      hashPassword(password),
+      safeName,
       city,
-      (input.address || coords.defaultAddress).trim(),
+      safeAddress,
       coords.lat,
       coords.lng,
-      normalizeDiet(input.diet),
+      normalizeDiet(typeof input.diet === 'string' ? input.diet : undefined),
       JSON.stringify(allergens),
-      Math.max(100, Number(input.budget) || 500),
+      normalizeBudgetInput(input.budget, 100, 500),
       now,
     ]
   );
@@ -156,10 +209,20 @@ export async function loginUser(
   email: string,
   password: string
 ): Promise<{ user: UserProfile; token: string; approvalToken: string }> {
+  const safeEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const safePassword = typeof password === 'string' ? password : '';
+  if (!safeEmail || safeEmail.length > MAX_EMAIL_LEN || !safePassword || safePassword.length > MAX_PASSWORD_LEN) {
+    throw new Error('Invalid email or password.');
+  }
   const row = await dbGet<Record<string, unknown>>('SELECT * FROM users WHERE email = ?', [
-    email.trim().toLowerCase(),
+    safeEmail,
   ]);
-  if (!row || !verifyPassword(password, String(row.password_hash))) {
+  if (!row) {
+    // Constant-work verification against a dummy hash reduces timing-based email enumeration
+    verifyPassword(safePassword, DUMMY_PASSWORD_HASH);
+    throw new Error('Invalid email or password.');
+  }
+  if (!verifyPassword(safePassword, String(row.password_hash))) {
     throw new Error('Invalid email or password.');
   }
   const user = rowToProfile(row);
@@ -181,11 +244,19 @@ export async function updateUserProfile(
   const current = await getUserById(userId);
   if (!current) throw new Error('User not found.');
 
-  const city = patch.city ? normalizeCity(patch.city) : current.city;
+  const city = typeof patch.city === 'string' && patch.city.trim() ? normalizeCity(patch.city) : current.city;
   const coords = CITY_COORDS[city] || CITY_COORDS[current.city];
   const allergens = Array.isArray(patch.allergens)
-    ? Array.from(new Set(patch.allergens.map((a) => String(a).trim().toLowerCase()).filter(Boolean)))
+    ? normalizeAllergensInput(patch.allergens)
     : current.allergens;
+  const nextName =
+    typeof patch.name === 'string' ? patch.name.trim().slice(0, MAX_NAME_LEN) || current.name : current.name;
+  const nextAddress =
+    typeof patch.address === 'string'
+      ? patch.address.trim().slice(0, MAX_ADDRESS_LEN) || coords.defaultAddress
+      : current.address;
+  const nextDiet = typeof patch.diet === 'string' ? normalizeDiet(patch.diet) : current.diet;
+  const nextBudget = patch.budget !== undefined ? normalizeBudgetInput(patch.budget, 100, current.budget) : current.budget;
 
   await dbRun(
     `
@@ -194,14 +265,14 @@ export async function updateUserProfile(
       WHERE id = ?
     `,
     [
-      (patch.name ?? current.name).trim() || current.name,
+      nextName,
       city,
-      (patch.address ?? current.address).trim() || coords.defaultAddress,
+      nextAddress,
       coords.lat,
       coords.lng,
-      patch.diet ? normalizeDiet(patch.diet) : current.diet,
+      nextDiet,
       JSON.stringify(allergens),
-      Math.max(100, Number(patch.budget ?? current.budget) || 500),
+      nextBudget,
       userId,
     ]
   );
@@ -223,13 +294,19 @@ export async function createEvalUserAndToken(profile: {
   address?: string;
   name?: string;
 }): Promise<{ token: string; user: UserProfile }> {
-  const city = normalizeCity(profile.city);
+  const city = normalizeCity(typeof profile.city === 'string' ? profile.city : undefined);
   const coords = CITY_COORDS[city];
-  const diet = normalizeDiet(profile.diet);
-  const allergens = Array.isArray(profile.allergens)
-    ? Array.from(new Set(profile.allergens.map((a) => String(a).trim().toLowerCase()).filter(Boolean)))
-    : [];
-  const budget = Math.max(50, Number(profile.budget) || 500);
+  const diet = normalizeDiet(typeof profile.diet === 'string' ? profile.diet : undefined);
+  const allergens = normalizeAllergensInput(profile.allergens);
+  const budget = normalizeBudgetInput(profile.budget, 50, 500);
+  const safeName =
+    typeof profile.name === 'string' && profile.name.trim()
+      ? profile.name.trim().slice(0, MAX_NAME_LEN)
+      : `Eval User (${diet})`;
+  const safeAddress =
+    typeof profile.address === 'string' && profile.address.trim()
+      ? profile.address.trim().slice(0, MAX_ADDRESS_LEN)
+      : coords.defaultAddress;
 
   const id = `U_EVAL_${crypto.randomBytes(6).toString('hex')}`;
   const email = `${id.toLowerCase()}@eval.twiggy.local`;
@@ -244,9 +321,9 @@ export async function createEvalUserAndToken(profile: {
       id,
       email,
       hashPassword(crypto.randomBytes(16).toString('hex')),
-      profile.name || `Eval User (${diet})`,
+      safeName,
       city,
-      profile.address || coords.defaultAddress,
+      safeAddress,
       coords.lat,
       coords.lng,
       diet,
@@ -277,13 +354,18 @@ export function extractCookie(req: Request, name: string): string | null {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
-    if (k === name) return decodeURIComponent(part.slice(idx + 1).trim());
+    if (k === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
+    }
   }
   return null;
 }
 
 export function setApprovalCookie(req: Request, res: Response, approvalToken: string): void {
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
   const attrs = [
     `${APPROVAL_COOKIE_NAME}=${encodeURIComponent(approvalToken)}`,
     'HttpOnly',
@@ -291,7 +373,19 @@ export function setApprovalCookie(req: Request, res: Response, approvalToken: st
     'Path=/api',
     `Max-Age=${30 * 24 * 3600}`,
   ];
-  if (isHttps) attrs.push('Secure');
+  if (isSecureRequest(req)) attrs.push('Secure');
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+export function clearApprovalCookie(req: Request, res: Response): void {
+  const attrs = [
+    `${APPROVAL_COOKIE_NAME}=`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/api',
+    'Max-Age=0',
+  ];
+  if (isSecureRequest(req)) attrs.push('Secure');
   res.setHeader('Set-Cookie', attrs.join('; '));
 }
 
@@ -315,7 +409,8 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
       next();
     })
     .catch((err) => {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Auth lookup failed.' });
+      console.error('Auth lookup error:', err);
+      res.status(500).json({ error: 'Authentication service unavailable.' });
     });
 }
 

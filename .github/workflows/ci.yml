@@ -37,7 +37,7 @@ jobs:
       - name: Run restart durability & lost-response recovery tests (5 tests)
         run: npm run test:recovery
 
-      - name: Run live HTTP + MCP eval harness (40 intents) and adversarial security suite (27 tests)
+      - name: Run live HTTP + MCP eval harness (40 intents) and adversarial security suite (28 tests)
         env:
           PORT: 3000
           BASE_URL: http://127.0.0.1:3000

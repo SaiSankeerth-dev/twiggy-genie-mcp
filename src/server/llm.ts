@@ -152,6 +152,12 @@ export interface LlmExecutionContext {
 const NEGATION_OR_CONDITION_RE =
   /\b(don't|do not|dont|wait|hold on|not yet|but|change|instead|first|before)\b/i;
 
+function toOptionalFiniteNumber(value: unknown): number | undefined {
+  if (value == null || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 async function executeNamedTool(
   user: UserProfile,
   name: string,
@@ -165,11 +171,11 @@ async function executeNamedTool(
         city: args.city ? String(args.city) : user.city,
         cuisine: args.cuisine ? String(args.cuisine) : undefined,
         veg_only: Boolean(args.veg_only),
-        max_price: args.max_price != null ? Number(args.max_price) : undefined,
-        min_rating: args.min_rating != null ? Number(args.min_rating) : undefined,
-        max_eta_minutes: args.max_eta_minutes != null ? Number(args.max_eta_minutes) : undefined,
+        max_price: toOptionalFiniteNumber(args.max_price),
+        min_rating: toOptionalFiniteNumber(args.min_rating),
+        max_eta_minutes: toOptionalFiniteNumber(args.max_eta_minutes),
         open_only: args.open_only !== false,
-        limit: args.limit != null ? Number(args.limit) : 10,
+        limit: toOptionalFiniteNumber(args.limit) ?? 10,
       });
       return {
         data: {
@@ -182,9 +188,9 @@ async function executeNamedTool(
     case 'get_menu': {
       const m = await getMenu(user, String(args.restaurant_id || ''), {
         query: args.query ? String(args.query) : undefined,
-        max_price: args.max_price != null ? Number(args.max_price) : undefined,
-        min_spice: args.min_spice != null ? Number(args.min_spice) : undefined,
-        max_spice: args.max_spice != null ? Number(args.max_spice) : undefined,
+        max_price: toOptionalFiniteNumber(args.max_price),
+        min_spice: toOptionalFiniteNumber(args.min_spice),
+        max_spice: toOptionalFiniteNumber(args.max_spice),
       });
       return {
         data: {
@@ -368,7 +374,10 @@ export async function runLlmToolLoop(
       const tc = msg.tool_calls[i];
       let args: Record<string, unknown> = {};
       try {
-        args = JSON.parse(tc.function.arguments || '{}');
+        const parsed = JSON.parse(tc.function.arguments || '{}');
+        args = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {};
       } catch {
         args = {};
       }

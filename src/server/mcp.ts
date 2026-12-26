@@ -34,10 +34,10 @@ function errorContent(err: unknown) {
       ],
     };
   }
-  const msg = err instanceof Error ? err.message : 'Unexpected tool error';
+  console.error('Unexpected MCP tool error:', err);
   return {
     isError: true,
-    content: [{ type: 'text' as const, text: JSON.stringify({ error: msg, code: 'INTERNAL_ERROR' }) }],
+    content: [{ type: 'text' as const, text: JSON.stringify({ error: 'Unexpected tool error', code: 'INTERNAL_ERROR' }) }],
   };
 }
 
@@ -248,12 +248,13 @@ export async function handleMcpHttpRequest(req: Request, res: Response): Promise
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   } catch (err) {
+    console.error('MCP request error:', err);
     if (!res.headersSent) {
       res.status(500).json({
         jsonrpc: '2.0',
         error: {
           code: -32603,
-          message: err instanceof Error ? err.message : 'Internal MCP server error',
+          message: 'Internal MCP server error',
         },
         id: null,
       });
