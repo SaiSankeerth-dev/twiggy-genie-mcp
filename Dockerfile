@@ -23,7 +23,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=builder /app/dist ./dist
 COPY data ./data
 
-RUN chown -R node:node /app/data
+RUN mkdir -p /var/data && chown -R node:node /app/data /var/data
 USER node
 
 EXPOSE 3000
