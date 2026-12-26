@@ -22,7 +22,9 @@ export const PROJECT_ROOT = resolveProjectRoot();
 const DATA_DIR = path.join(PROJECT_ROOT, 'data');
 const DB_PATH = process.env.DATABASE_PATH
   ? path.resolve(PROJECT_ROOT, process.env.DATABASE_PATH)
-  : path.join(DATA_DIR, 'twiggy.db');
+  : process.env.VERCEL
+    ? '/tmp/twiggy.db'
+    : path.join(DATA_DIR, 'twiggy.db');
 
 export const CITY_COORDS: Record<string, { lat: number; lng: number; defaultAddress: string }> = {
   Bengaluru: { lat: 12.9716, lng: 77.5946, defaultAddress: '100 Feet Road, Indiranagar, Bengaluru' },

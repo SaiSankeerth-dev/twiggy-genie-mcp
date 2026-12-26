@@ -403,9 +403,13 @@ if (fs.existsSync(publicDir)) {
   });
 }
 
-const PORT = Number(process.env.PORT) || 3000;
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Twiggy Genie server running at http://localhost:${PORT}`);
-  console.log(`  MCP endpoint (Streamable HTTP): http://localhost:${PORT}/mcp`);
-  console.log(`  Eval token endpoint:            POST http://localhost:${PORT}/api/eval/token`);
-});
+export default app;
+
+if (!process.env.VERCEL) {
+  const PORT = Number(process.env.PORT) || 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Twiggy Genie server running at http://localhost:${PORT}`);
+    console.log(`  MCP endpoint (Streamable HTTP): http://localhost:${PORT}/mcp`);
+    console.log(`  Eval token endpoint:            POST http://localhost:${PORT}/api/eval/token`);
+  });
+}
