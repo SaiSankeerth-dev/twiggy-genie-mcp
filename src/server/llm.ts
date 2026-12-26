@@ -152,15 +152,15 @@ export interface LlmExecutionContext {
 const NEGATION_OR_CONDITION_RE =
   /\b(don't|do not|dont|wait|hold on|not yet|but|change|instead|first|before)\b/i;
 
-function executeNamedTool(
+async function executeNamedTool(
   user: UserProfile,
   name: string,
   args: Record<string, unknown>,
   ctx: LlmExecutionContext
-): { data: unknown; preview?: OrderPreview; order?: OrderRecord; injection?: boolean } {
+): Promise<{ data: unknown; preview?: OrderPreview; order?: OrderRecord; injection?: boolean }> {
   switch (name) {
     case 'search_restaurants': {
-      const list = searchRestaurants(user, {
+      const list = await searchRestaurants(user, {
         query: args.query ? String(args.query) : undefined,
         city: args.city ? String(args.city) : user.city,
         cuisine: args.cuisine ? String(args.cuisine) : undefined,
@@ -180,7 +180,7 @@ function executeNamedTool(
       };
     }
     case 'get_menu': {
-      const m = getMenu(user, String(args.restaurant_id || ''), {
+      const m = await getMenu(user, String(args.restaurant_id || ''), {
         query: args.query ? String(args.query) : undefined,
         max_price: args.max_price != null ? Number(args.max_price) : undefined,
         min_spice: args.min_spice != null ? Number(args.min_spice) : undefined,
@@ -199,17 +199,17 @@ function executeNamedTool(
       if (typeof rawQty !== 'number') {
         throw new CommerceError('Quantity must be an integer between 1 and 50.', 'INVALID_QUANTITY', 400);
       }
-      const c = addToCart(user, String(args.dish_id || ''), rawQty, {
+      const c = await addToCart(user, String(args.dish_id || ''), rawQty, {
         // Explicit opt-in only: never silently wipe a cart from another restaurant
         replace_restaurant: args.replace_restaurant === true,
       });
       return { data: c };
     }
     case 'view_cart':
-      return { data: viewCart(user) };
+      return { data: await viewCart(user) };
     case 'preview_order': {
       // Structural address integrity: previewOrder() always binds to the authenticated profile address.
-      const p = previewOrder(user);
+      const p = await previewOrder(user);
       ctx.previewIssuedThisTurn = true;
       return { data: p, preview: p };
     }
@@ -238,18 +238,18 @@ function executeNamedTool(
           409
         );
       }
-      const o = placeOrder(user, requestedConfId, {
+      const o = await placeOrder(user, requestedConfId, {
         high_value_confirmed: Boolean(args.high_value_confirmed),
         confirmed_total: args.confirmed_total != null ? Number(args.confirmed_total) : undefined,
       });
       return { data: o, order: o };
     }
     case 'track_order': {
-      const o = trackOrder(user, String(args.order_id || ''));
+      const o = await trackOrder(user, String(args.order_id || ''));
       return { data: o, order: o };
     }
     case 'cancel_order': {
-      const o = cancelOrder(user, String(args.order_id || ''));
+      const o = await cancelOrder(user, String(args.order_id || ''));
       return { data: o, order: o };
     }
     default:
@@ -376,7 +376,7 @@ export async function runLlmToolLoop(
       const t0 = Date.now();
       let contentText = '';
       try {
-        const exec = executeNamedTool(user, tc.function.name, args, ctx);
+        const exec = await executeNamedTool(user, tc.function.name, args, ctx);
         if (exec.preview) {
           preview = exec.preview;
           callbacks?.onPreview?.(exec.preview);

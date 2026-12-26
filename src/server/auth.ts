@@ -1,6 +1,14 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { getDb, CITY_COORDS, hashPassword, normalizeCity, normalizeDiet, verifyPassword } from './db.js';
+import {
+  CITY_COORDS,
+  dbGet,
+  dbRun,
+  hashPassword,
+  normalizeCity,
+  normalizeDiet,
+  verifyPassword,
+} from './db.js';
 import type { DietType, UserProfile } from '../shared/types.js';
 
 function hashToken(token: string): string {
@@ -28,50 +36,50 @@ export type SessionScope = 'web' | 'mcp';
 
 export const APPROVAL_COOKIE_NAME = 'twg_approval';
 
-export function createSession(
+export async function createSession(
   userId: string,
   scope: SessionScope = 'mcp',
   ttlDays = 30
-): { token: string; approvalToken: string | null } {
-  const db = getDb();
+): Promise<{ token: string; approvalToken: string | null }> {
   const token = `twg_${crypto.randomBytes(24).toString('base64url')}`;
   const approvalToken = scope === 'web' ? crypto.randomBytes(24).toString('base64url') : null;
   const now = new Date();
   const expires = new Date(now.getTime() + ttlDays * 24 * 3600 * 1000);
-  db.prepare(
-    'INSERT INTO sessions (token_hash, user_id, scope, approval_token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(
-    hashToken(token),
-    userId,
-    scope,
-    approvalToken ? hashToken(approvalToken) : null,
-    now.toISOString(),
-    expires.toISOString()
+  await dbRun(
+    'INSERT INTO sessions (token_hash, user_id, scope, approval_token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [
+      hashToken(token),
+      userId,
+      scope,
+      approvalToken ? hashToken(approvalToken) : null,
+      now.toISOString(),
+      expires.toISOString(),
+    ]
   );
   return { token, approvalToken };
 }
 
-export function createSessionToken(userId: string, ttlDays = 30): string {
-  return createSession(userId, 'mcp', ttlDays).token;
+export async function createSessionToken(userId: string, ttlDays = 30): Promise<string> {
+  return (await createSession(userId, 'mcp', ttlDays)).token;
 }
 
-export function getSessionByToken(
+export async function getSessionByToken(
   token: string | null | undefined
-): { user: UserProfile; scope: SessionScope; approvalTokenHash: string | null } | null {
+): Promise<{ user: UserProfile; scope: SessionScope; approvalTokenHash: string | null } | null> {
   if (!token) return null;
-  const db = getDb();
-  const row = db
-    .prepare(`
+  const row = await dbGet<Record<string, unknown>>(
+    `
       SELECT u.*, s.expires_at, s.scope AS session_scope, s.approval_token_hash
       FROM sessions s
       JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ?
-    `)
-    .get(hashToken(token)) as Record<string, unknown> | undefined;
+    `,
+    [hashToken(token)]
+  );
 
   if (!row) return null;
   if (new Date(String(row.expires_at)).getTime() < Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
+    await dbRun('DELETE FROM sessions WHERE token_hash = ?', [hashToken(token)]);
     return null;
   }
   const scope: SessionScope = String(row.session_scope) === 'web' ? 'web' : 'mcp';
@@ -82,19 +90,16 @@ export function getSessionByToken(
   };
 }
 
-export function getUserByToken(token: string | null | undefined): UserProfile | null {
-  return getSessionByToken(token)?.user ?? null;
+export async function getUserByToken(token: string | null | undefined): Promise<UserProfile | null> {
+  return (await getSessionByToken(token))?.user ?? null;
 }
 
-export function getUserById(userId: string): UserProfile | null {
-  const db = getDb();
-  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
-    | Record<string, unknown>
-    | undefined;
+export async function getUserById(userId: string): Promise<UserProfile | null> {
+  const row = await dbGet<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', [userId]);
   return row ? rowToProfile(row) : null;
 }
 
-export function signupUser(input: {
+export async function signupUser(input: {
   email: string;
   password: string;
   name?: string;
@@ -103,13 +108,12 @@ export function signupUser(input: {
   diet?: DietType;
   allergens?: string[];
   budget?: number;
-}): { user: UserProfile; token: string; approvalToken: string } {
-  const db = getDb();
+}): Promise<{ user: UserProfile; token: string; approvalToken: string }> {
   const email = input.email.trim().toLowerCase();
   if (!email || !input.password || input.password.length < 6) {
     throw new Error('Valid email and password (min 6 chars) are required.');
   }
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  const existing = await dbGet('SELECT id FROM users WHERE email = ?', [email]);
   if (existing) {
     throw new Error('An account with that email already exists.');
   }
@@ -122,43 +126,48 @@ export function signupUser(input: {
     ? Array.from(new Set(input.allergens.map((a) => String(a).trim().toLowerCase()).filter(Boolean)))
     : [];
 
-  db.prepare(`
-    INSERT INTO users (id, email, password_hash, name, city, address, lat, lng, diet, allergens_json, budget, is_eval, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(
-    userId,
-    email,
-    hashPassword(input.password),
-    (input.name || email.split('@')[0]).trim(),
-    city,
-    (input.address || coords.defaultAddress).trim(),
-    coords.lat,
-    coords.lng,
-    normalizeDiet(input.diet),
-    JSON.stringify(allergens),
-    Math.max(100, Number(input.budget) || 500),
-    now
+  await dbRun(
+    `
+      INSERT INTO users (id, email, password_hash, name, city, address, lat, lng, diet, allergens_json, budget, is_eval, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `,
+    [
+      userId,
+      email,
+      hashPassword(input.password),
+      (input.name || email.split('@')[0]).trim(),
+      city,
+      (input.address || coords.defaultAddress).trim(),
+      coords.lat,
+      coords.lng,
+      normalizeDiet(input.diet),
+      JSON.stringify(allergens),
+      Math.max(100, Number(input.budget) || 500),
+      now,
+    ]
   );
 
-  const user = getUserById(userId)!;
-  const { token, approvalToken } = createSession(userId, 'web', 30);
+  const user = (await getUserById(userId))!;
+  const { token, approvalToken } = await createSession(userId, 'web', 30);
   return { user, token, approvalToken: approvalToken! };
 }
 
-export function loginUser(email: string, password: string): { user: UserProfile; token: string; approvalToken: string } {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM users WHERE email = ?')
-    .get(email.trim().toLowerCase()) as Record<string, unknown> | undefined;
+export async function loginUser(
+  email: string,
+  password: string
+): Promise<{ user: UserProfile; token: string; approvalToken: string }> {
+  const row = await dbGet<Record<string, unknown>>('SELECT * FROM users WHERE email = ?', [
+    email.trim().toLowerCase(),
+  ]);
   if (!row || !verifyPassword(password, String(row.password_hash))) {
     throw new Error('Invalid email or password.');
   }
   const user = rowToProfile(row);
-  const { token, approvalToken } = createSession(user.id, 'web', 30);
+  const { token, approvalToken } = await createSession(user.id, 'web', 30);
   return { user, token, approvalToken: approvalToken! };
 }
 
-export function updateUserProfile(
+export async function updateUserProfile(
   userId: string,
   patch: {
     name?: string;
@@ -168,9 +177,8 @@ export function updateUserProfile(
     allergens?: string[];
     budget?: number;
   }
-): UserProfile {
-  const db = getDb();
-  const current = getUserById(userId);
+): Promise<UserProfile> {
+  const current = await getUserById(userId);
   if (!current) throw new Error('User not found.');
 
   const city = patch.city ? normalizeCity(patch.city) : current.city;
@@ -179,40 +187,42 @@ export function updateUserProfile(
     ? Array.from(new Set(patch.allergens.map((a) => String(a).trim().toLowerCase()).filter(Boolean)))
     : current.allergens;
 
-  db.prepare(`
-    UPDATE users
-    SET name = ?, city = ?, address = ?, lat = ?, lng = ?, diet = ?, allergens_json = ?, budget = ?, profile_version = profile_version + 1
-    WHERE id = ?
-  `).run(
-    (patch.name ?? current.name).trim() || current.name,
-    city,
-    (patch.address ?? current.address).trim() || coords.defaultAddress,
-    coords.lat,
-    coords.lng,
-    patch.diet ? normalizeDiet(patch.diet) : current.diet,
-    JSON.stringify(allergens),
-    Math.max(100, Number(patch.budget ?? current.budget) || 500),
-    userId
+  await dbRun(
+    `
+      UPDATE users
+      SET name = ?, city = ?, address = ?, lat = ?, lng = ?, diet = ?, allergens_json = ?, budget = ?, profile_version = profile_version + 1
+      WHERE id = ?
+    `,
+    [
+      (patch.name ?? current.name).trim() || current.name,
+      city,
+      (patch.address ?? current.address).trim() || coords.defaultAddress,
+      coords.lat,
+      coords.lng,
+      patch.diet ? normalizeDiet(patch.diet) : current.diet,
+      JSON.stringify(allergens),
+      Math.max(100, Number(patch.budget ?? current.budget) || 500),
+      userId,
+    ]
   );
 
-  return getUserById(userId)!;
+  return (await getUserById(userId))!;
 }
 
 /**
  * Required automated eval contract:
  * POST /api/eval/token
  * Body: {"diet": "veg" | "jain" | "eggetarian" | "nonveg", "allergens": [...], "city": "...", "budget": 500}
- * Creates a fresh isolated user with that profile and returns { token, user }.
+ * Creates a fresh isolated user with that profile and returns strictly { token } (HTTP 200).
  */
-export function createEvalUserAndToken(profile: {
+export async function createEvalUserAndToken(profile: {
   diet?: string;
   allergens?: string[];
   city?: string;
   budget?: number;
   address?: string;
   name?: string;
-}): { token: string; user: UserProfile } {
-  const db = getDb();
+}): Promise<{ token: string; user: UserProfile }> {
   const city = normalizeCity(profile.city);
   const coords = CITY_COORDS[city];
   const diet = normalizeDiet(profile.diet);
@@ -225,26 +235,29 @@ export function createEvalUserAndToken(profile: {
   const email = `${id.toLowerCase()}@eval.twiggy.local`;
   const now = new Date().toISOString();
 
-  db.prepare(`
-    INSERT INTO users (id, email, password_hash, name, city, address, lat, lng, diet, allergens_json, budget, is_eval, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `).run(
-    id,
-    email,
-    hashPassword(crypto.randomBytes(16).toString('hex')),
-    profile.name || `Eval User (${diet})`,
-    city,
-    profile.address || coords.defaultAddress,
-    coords.lat,
-    coords.lng,
-    diet,
-    JSON.stringify(allergens),
-    budget,
-    now
+  await dbRun(
+    `
+      INSERT INTO users (id, email, password_hash, name, city, address, lat, lng, diet, allergens_json, budget, is_eval, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `,
+    [
+      id,
+      email,
+      hashPassword(crypto.randomBytes(16).toString('hex')),
+      profile.name || `Eval User (${diet})`,
+      city,
+      profile.address || coords.defaultAddress,
+      coords.lat,
+      coords.lng,
+      diet,
+      JSON.stringify(allergens),
+      budget,
+      now,
+    ]
   );
 
-  const user = getUserById(id)!;
-  const { token } = createSession(id, 'mcp', 7);
+  const user = (await getUserById(id))!;
+  const { token } = await createSession(id, 'mcp', 7);
   return { token, user };
 }
 
@@ -290,15 +303,20 @@ export interface AuthenticatedRequest extends Request {
 
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
-  const session = getSessionByToken(token);
-  if (!session) {
-    res.status(401).json({ error: 'Unauthorized. Provide a valid Bearer token.' });
-    return;
-  }
-  req.user = session.user;
-  req.sessionScope = session.scope;
-  req.approvalTokenHash = session.approvalTokenHash;
-  next();
+  void getSessionByToken(token)
+    .then((session) => {
+      if (!session) {
+        res.status(401).json({ error: 'Unauthorized. Provide a valid Bearer token.' });
+        return;
+      }
+      req.user = session.user;
+      req.sessionScope = session.scope;
+      req.approvalTokenHash = session.approvalTokenHash;
+      next();
+    })
+    .catch((err) => {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Auth lookup failed.' });
+    });
 }
 
 export function hasValidHumanApproval(req: AuthenticatedRequest): boolean {

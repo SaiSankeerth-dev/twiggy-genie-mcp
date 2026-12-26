@@ -17,6 +17,7 @@
     "eval": "tsx scripts/eval.ts"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",

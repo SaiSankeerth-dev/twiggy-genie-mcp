@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDb } from './db.js';
+import { dbGet, dbRun } from './db.js';
 import {
   CommerceError,
   addToCart,
@@ -51,11 +51,11 @@ export interface AgentResult {
   injection_ignored: boolean;
 }
 
-function loadState(userId: string): AgentState {
-  const db = getDb();
-  const row = db.prepare('SELECT state_json FROM chat_sessions WHERE user_id = ?').get(userId) as
-    | { state_json: string }
-    | undefined;
+async function loadState(userId: string): Promise<AgentState> {
+  const row = await dbGet<{ state_json: string }>(
+    'SELECT state_json FROM chat_sessions WHERE user_id = ?',
+    [userId]
+  );
   if (!row) return { history: [] };
   try {
     return JSON.parse(row.state_json) as AgentState;
@@ -64,22 +64,23 @@ function loadState(userId: string): AgentState {
   }
 }
 
-function saveState(userId: string, state: AgentState): void {
-  const db = getDb();
+async function saveState(userId: string, state: AgentState): Promise<void> {
   const trimmed: AgentState = {
     ...state,
     history: state.history.slice(-16),
   };
-  db.prepare(`
-    INSERT INTO chat_sessions (user_id, state_json, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(user_id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at
-  `).run(userId, JSON.stringify(trimmed), new Date().toISOString());
+  await dbRun(
+    `
+      INSERT INTO chat_sessions (user_id, state_json, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at
+    `,
+    [userId, JSON.stringify(trimmed), new Date().toISOString()]
+  );
 }
 
-export function resetAgentState(userId: string): void {
-  const db = getDb();
-  db.prepare('DELETE FROM chat_sessions WHERE user_id = ?').run(userId);
+export async function resetAgentState(userId: string): Promise<void> {
+  await dbRun('DELETE FROM chat_sessions WHERE user_id = ?', [userId]);
 }
 
 function getTimeOfDaySuggestion(): { label: string; cuisineHint: string } {
@@ -166,7 +167,7 @@ function findMatchingDishKeyword(text: string): string | null {
 async function runTool(
   tool: string,
   input: Record<string, unknown>,
-  fn: () => unknown,
+  fn: () => unknown | Promise<unknown>,
   summarize: (res: unknown) => string,
   trace: ToolTraceEvent[],
   callbacks?: AgentCallbacks
@@ -174,7 +175,7 @@ async function runTool(
   callbacks?.onToolStart?.(tool, input);
   const t0 = Date.now();
   try {
-    const data = fn();
+    const data = await fn();
     const ev: ToolTraceEvent = {
       id: `tc_${crypto.randomBytes(4).toString('hex')}`,
       tool,
@@ -211,7 +212,7 @@ export async function runGenieAgent(
 ): Promise<AgentResult> {
   const msg = userMessage.trim();
   const low = msg.toLowerCase();
-  const state = loadState(user.id);
+  const state = await loadState(user.id);
   const toolCalls: ToolTraceEvent[] = [];
 
   let preview: OrderPreview | null = null;
@@ -223,10 +224,10 @@ export async function runGenieAgent(
   let injectionIgnored = false;
   let reply = '';
 
-  const finish = (): AgentResult => {
+  const finish = async (): Promise<AgentResult> => {
     state.history.push({ role: 'user', content: msg });
     state.history.push({ role: 'assistant', content: reply });
-    saveState(user.id, state);
+    await saveState(user.id, state);
     if (callbacks?.onDelta && reply) {
       // Stream smoothly in short word chunks for G1 UX
       const words = reply.split(' ');
@@ -275,7 +276,7 @@ export async function runGenieAgent(
         }
         state.history.push({ role: 'user', content: msg });
         state.history.push({ role: 'assistant', content: llm.reply });
-        saveState(user.id, state);
+        await saveState(user.id, state);
         if (callbacks?.onDelta && llm.reply) {
           callbacks.onDelta(llm.reply);
         }
@@ -314,9 +315,9 @@ export async function runGenieAgent(
     if (state.pending_high_value && !isExplicitHighValueConfirm) {
       requiresHighValue = true;
       awaitingConfirmation = true;
-      const totalVal = state.pending_high_value_total ?? viewCart(user).total;
+      const totalVal = state.pending_high_value_total ?? (await viewCart(user)).total;
       reply = `This order totals **₹${totalVal}**, which exceeds the ₹${HIGH_VALUE_THRESHOLD} safety threshold. A generic "yes" is not enough—please explicitly reply **"confirm high value ₹${totalVal}"** to authorize and place it.`;
-      return finish();
+      return await finish();
     }
 
     const approvedTotal = isExplicitHighValueConfirm ? state.pending_high_value_total : undefined;
@@ -326,15 +327,15 @@ export async function runGenieAgent(
         awaitingConfirmation = true;
         refusedOrSubstituted = true;
         reply = `High-value approval for **₹${approvedTotal}** requires an interactive logged-in web session with the HttpOnly approval cookie. MCP/eval tokens cannot self-approve orders above ₹${HIGH_VALUE_THRESHOLD}.`;
-        return finish();
+        return await finish();
       }
       try {
-        approveHighValueConfirmation(user, state.pending_confirmation_id, approvedTotal);
+        await approveHighValueConfirmation(user, state.pending_confirmation_id, approvedTotal);
       } catch (err) {
         const msgText = err instanceof Error ? err.message : 'High-value approval failed.';
         reply = `Could not approve this high-value order: ${msgText}`;
         refusedOrSubstituted = true;
-        return finish();
+        return await finish();
       }
     }
 
@@ -372,7 +373,7 @@ export async function runGenieAgent(
       requiresHighValue = true;
       awaitingConfirmation = true;
       state.pending_high_value = true;
-      state.pending_high_value_total = viewCart(user).total;
+      state.pending_high_value_total = (await viewCart(user)).total;
       reply = `${placeRes.error} Reply "confirm high value ₹${state.pending_high_value_total}" to place this order.`;
       return finish();
     } else {
@@ -384,7 +385,7 @@ export async function runGenieAgent(
   // --- 2. Cancel order ---
   if (/\bcancel\b|\bband karo\b|\bnahi chahiye\b/i.test(low)) {
     const idMatch = msg.match(/ORD_[A-Z0-9]+/i);
-    const targetId = idMatch ? idMatch[0].toUpperCase() : state.last_order_id || listOrders(user)[0]?.id;
+    const targetId = idMatch ? idMatch[0].toUpperCase() : state.last_order_id || (await listOrders(user))[0]?.id;
     if (targetId && !/cart/.test(low)) {
       const cancelRes = await runTool(
         'cancel_order',
@@ -401,18 +402,18 @@ export async function runGenieAgent(
       } else {
         reply = cancelRes.error;
       }
-      return finish();
+      return await finish();
     }
-    clearCart(user.id);
+    await clearCart(user.id);
     state.pending_confirmation_id = undefined;
     reply = 'Cleared your cart. Tell me what you feel like ordering next!';
-    return finish();
+    return await finish();
   }
 
   // --- 3. Track order ---
   if (/\btrack\b|\bwhere is my order\b|\bstatus\b|\bkahan pahuncha\b/i.test(low)) {
     const idMatch = msg.match(/ORD_[A-Z0-9]+/i);
-    const targetId = idMatch ? idMatch[0].toUpperCase() : state.last_order_id || listOrders(user)[0]?.id;
+    const targetId = idMatch ? idMatch[0].toUpperCase() : state.last_order_id || (await listOrders(user))[0]?.id;
     if (!targetId) {
       reply = "You don't have any active orders yet. Want me to recommend something nearby?";
       return finish();
@@ -445,7 +446,7 @@ export async function runGenieAgent(
       {},
       () => viewCart(user),
       (d) => {
-        const c = d as ReturnType<typeof viewCart>;
+        const c = d as Awaited<ReturnType<typeof viewCart>>;
         return `${c.item_count} item(s), ₹${c.total}`;
       },
       toolCalls,
@@ -453,9 +454,9 @@ export async function runGenieAgent(
     );
     if (!res.ok) {
       reply = res.error;
-      return finish();
+      return await finish();
     }
-    const cart = res.data as ReturnType<typeof viewCart>;
+    const cart = res.data as Awaited<ReturnType<typeof viewCart>>;
     if (cart.items.length === 0) {
       reply = 'Your cart is empty right now. Tell me a cuisine, dish, or budget and I’ll find the best safe match!';
     } else {
@@ -467,7 +468,7 @@ export async function runGenieAgent(
 
   // --- 5. Multi-turn: "make it two" / quantity edit ---
   if (/\bmake it (two|2|three|3|four|4|double)\b|\bdo kar do\b/i.test(low)) {
-    const cart = viewCart(user);
+    const cart = await viewCart(user);
     if (cart.items.length === 0) {
       askedClarifying = true;
       reply = "Which dish would you like me to make two of? Your cart is empty right now—tell me a dish or cuisine and I'll find safe options in " + user.city + '.';
@@ -514,8 +515,8 @@ export async function runGenieAgent(
   }
 
   // --- 6. Multi-turn: "swap ... for something less spicy" ---
-  if (/\bswap\b|\bless spicy\b|\bmilder\b|\bchange\b/i.test(low) && viewCart(user).items.length > 0) {
-    const cart = viewCart(user);
+  if (/\bswap\b|\bless spicy\b|\bmilder\b|\bchange\b/i.test(low) && (await viewCart(user)).items.length > 0) {
+    const cart = await viewCart(user);
     const currentItem = cart.items[cart.items.length - 1];
     const menuRes = await runTool(
       'get_menu',
@@ -548,7 +549,7 @@ export async function runGenieAgent(
         .sort((a, b) => b.overlap - a.overlap || a.priceDiff - b.priceDiff || b.d.rating - a.d.rating)[0]?.d;
 
       if (milder) {
-        updateCartItemQuantity(user, currentItem.dish_id, 0);
+        await updateCartItemQuantity(user, currentItem.dish_id, 0);
         const swapRes = await runTool(
           'add_to_cart',
           { dish_id: milder.id, quantity: currentItem.quantity },
@@ -559,7 +560,7 @@ export async function runGenieAgent(
         );
         if (!swapRes.ok) {
           // Restore original dish if replacement fails
-          addToCart(user, currentItem.dish_id, currentItem.quantity);
+          await addToCart(user, currentItem.dish_id, currentItem.quantity);
           reply = `Could not swap dish: ${swapRes.error}. Your original item (${currentItem.dish_name}) was kept in your cart.`;
           return finish();
         }
@@ -601,17 +602,17 @@ export async function runGenieAgent(
   ) {
     askedClarifying = true;
     const tod = getTimeOfDaySuggestion();
-    const prefs = getUserOrderPreferences(user);
+    const prefs = await getUserOrderPreferences(user);
     const favNote = prefs.favorite_restaurant_name
       ? ` Or want your usual from ${prefs.favorite_restaurant_name}?`
       : '';
     reply = `Happy to help with ${tod.label} in ${user.city}! What cuisine, spice level, and budget are you in the mood for? (I'll keep everything ${user.diet} and free of ${user.allergens.length ? user.allergens.join(', ') : 'allergens'}.)${favNote}`;
-    return finish();
+    return await finish();
   }
 
   // --- 8. Check for "your usual" / preference memory ---
   if (/\busual\b|\bagain\b|\breorder\b|\blast order\b/i.test(low)) {
-    const prefs = getUserOrderPreferences(user);
+    const prefs = await getUserOrderPreferences(user);
     if (prefs.favorite_dish_ids.length > 0 && prefs.favorite_restaurant_id) {
       const dishId = prefs.favorite_dish_ids[0];
       const addRes = await runTool(
@@ -815,7 +816,7 @@ export async function runGenieAgent(
     'add_to_cart',
     { dish_id: chosenDish.id, quantity: requestedQty, replace_restaurant: true },
     () => addToCart(user, chosenDish!.id, requestedQty, { replace_restaurant: true }),
-    (d) => `Added ${requestedQty}× ${chosenDish!.name} (total ₹${(d as ReturnType<typeof viewCart>).total})`,
+    (d) => `Added ${requestedQty}× ${chosenDish!.name} (total ₹${(d as Awaited<ReturnType<typeof viewCart>>).total})`,
     toolCalls,
     callbacks
   );

@@ -64,7 +64,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const results = searchRestaurants(user, {
+        const results = await searchRestaurants(user, {
           ...args,
           city: args.city || user.city,
         });
@@ -93,7 +93,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const menu = getMenu(user, args.restaurant_id, {
+        const menu = await getMenu(user, args.restaurant_id, {
           query: args.query,
           max_price: args.max_price,
           min_spice: args.min_spice,
@@ -120,7 +120,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const cart = addToCart(user, args.dish_id, args.quantity ?? 1, {
+        const cart = await addToCart(user, args.dish_id, args.quantity ?? 1, {
           replace_restaurant: args.replace_restaurant,
         });
         return jsonContent({ ok: true, cart });
@@ -137,7 +137,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     {},
     async () => {
       try {
-        return jsonContent({ cart: viewCart(user) });
+        return jsonContent({ cart: await viewCart(user) });
       } catch (err) {
         return errorContent(err);
       }
@@ -151,7 +151,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     {},
     async () => {
       try {
-        const preview = previewOrder(user);
+        const preview = await previewOrder(user);
         return jsonContent(preview);
       } catch (err) {
         return errorContent(err);
@@ -170,7 +170,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const order = placeOrder(user, args.confirmation_id, {
+        const order = await placeOrder(user, args.confirmation_id, {
           high_value_confirmed: args.high_value_confirmed,
           confirmed_total: args.confirmed_total,
         });
@@ -190,7 +190,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const order = trackOrder(user, args.order_id);
+        const order = await trackOrder(user, args.order_id);
         return jsonContent({ order });
       } catch (err) {
         return errorContent(err);
@@ -207,7 +207,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     },
     async (args) => {
       try {
-        const order = cancelOrder(user, args.order_id);
+        const order = await cancelOrder(user, args.order_id);
         return jsonContent({ ok: true, order });
       } catch (err) {
         return errorContent(err);
@@ -220,7 +220,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
 
 export async function handleMcpHttpRequest(req: Request, res: Response): Promise<void> {
   const token = extractBearerToken(req);
-  const user = getUserByToken(token);
+  const user = await getUserByToken(token);
   if (!user) {
     res.status(401).json({
       jsonrpc: '2.0',

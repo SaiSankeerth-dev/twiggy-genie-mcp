@@ -50,6 +50,9 @@ cp .env.example .env
 PORT=3000
 NODE_ENV=development
 DATABASE_PATH=./data/twiggy.db
+# Optional remote Turso (libSQL) for multi-instance serverless persistence (e.g. Vercel)
+TURSO_DATABASE_URL=
+TURSO_AUTH_TOKEN=
 ORDER_STAGE_MS=8000
 BASE_URL=http://localhost:3000
 
@@ -181,7 +184,7 @@ twiggy-genie-mcp/
 │   │   ├── agent.ts           # Streaming Genie agent (multi-turn, Hinglish, high-value gate)
 │   │   ├── auth.ts            # scrypt auth, strict Bearer-only sessions, /api/eval/token
 │   │   ├── commerce.ts        # Search, menus, cart, atomic orders, ETA, timer rehydration
-│   │   ├── db.ts              # node:sqlite WAL DB, safe migrations, dataset seeder
+│   │   ├── db.ts              # Dual-driver DB: node:sqlite WAL locally, Turso (@libsql/client/web) remotely
 │   │   ├── group.ts           # Shareable group orders
 │   │   ├── guardrails.ts      # Diet, allergen, closed-store, >₹2,000, injection sanitizer
 │   │   ├── index.ts           # Express server (REST API, SSE, static SPA, /mcp)
@@ -197,7 +200,7 @@ twiggy-genie-mcp/
 
 ## Deployment
 
-- **Vercel (Live):** Deployed via `vercel.json` + `api/index.ts` (Fluid Compute, Node.js 26, `ssoProtection` set to `preview` only so production `/` and `/mcp` are publicly reachable). **Storage caveat:** On Vercel serverless, `src/server/db.ts` uses `/tmp/twiggy.db` when `DATABASE_PATH` is unset — Fluid Compute reuses warm instances, so single-instance flows work, but cold starts/concurrent scale-out/redeploys reset ephemeral `/tmp` state (for durable multi-instance persistence until 31 Jan, connect a Marketplace DB such as Neon Postgres, Supabase, or Turso, or deploy via Docker/Render Starter+ with a persistent `/var/data` volume).
+- **Vercel (Live):** Deployed via `vercel.json` + `api/index.ts` (Fluid Compute, Node.js 26, `ssoProtection` set to `preview` only so production `/` and `/mcp` are publicly reachable). **Durable Storage (Turso):** `src/server/db.ts` supports a dual-driver layer — set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` (e.g. via Vercel Dashboard → Storage → Turso) so all Fluid Compute instances share durable ACID libSQL storage (using pure-JS `@libsql/client/web`, batched `searchRestaurants()` queries, transactional `client.transaction('write')` confirmation consumption, and clock-based `syncOrderStatusFromClock()` progression across cold starts). If `TURSO_DATABASE_URL` is unset on Vercel, it falls back to ephemeral per-instance `/tmp/twiggy.db` (not suitable for multi-instance login/eval persistence).
 - **Render**: Blueprint included in `render.yaml` (`runtime: docker`, health check `/api/health`). **Persistence note:** Render's `free` plan uses an ephemeral filesystem (which is why the `disk:` block is commented out — Render rejects `disk:` on free plans). For production durability across container replacements, deploy on Render Starter+ with the `disk:` block uncommented at `/var/data`, attach a persistent volume on Railway/Fly.io, or migrate `src/server/db.ts` to managed PostgreSQL.
 - **Docker / Railway / Fly.io**: Multi-stage `Dockerfile` (`node:24-slim`, non-root `node` user, built-in `HEALTHCHECK`, exposes port `3000`).
 

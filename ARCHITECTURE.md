@@ -13,13 +13,13 @@ flowchart LR
     AG --> COM["Commerce Service Layer"]
     MCP --> COM
     COM --> GRD["Hard Guardrails (Diet, Allergens, Closed, >₹2000, Prompt Injection)"]
-    COM --> DB["SQLite (node:sqlite, WAL)"]
+    COM --> DB["SQLite (node:sqlite WAL / Turso libSQL)"]
     COM --> SIM["Order Lifecycle Simulator (SSE)"]
 ```
 
 ## Components
 
-1. **Database Layer (`src/server/db.ts`)**: Uses Node 24's built-in `node:sqlite` (`DatabaseSync`) in WAL mode with zero native C++ build dependencies. Automatically seeds the exact official dataset (`R001`–`R120`, `D0001`–`D3000`) and three demo accounts on startup.
+1. **Database Layer (`src/server/db.ts`)**: Dual-driver SQLite/libSQL abstraction exposing `dbAll`, `dbGet`, `dbRun`, and `dbTransaction`. Locally (and in Docker/Render/CI), it uses Node 24's built-in `node:sqlite` (`DatabaseSync`) in WAL mode with zero native C++ build dependencies (preserving synchronous `getDb()` for local tamper tests). When `TURSO_DATABASE_URL` is set (e.g. on Vercel), it uses pure-JS `@libsql/client/web` with `client.transaction('write')` so multi-instance serverless deployments share durable ACID state. Automatically seeds the exact official dataset (`R001`–`R120`, `D0001`–`D3000`, batched 250 rows at a time on Turso) and three demo accounts on startup.
 2. **Auth & Per-User Isolation (`src/server/auth.ts`)**: Passwords hashed with `crypto.scrypt` and constant-time comparison (`timingSafeEqual`). Session tokens are stored as SHA-256 hashes in the `sessions` table and accepted **strictly** via `Authorization: Bearer <token>` (query-string `?token=` is rejected with `401`; the web client uses `fetch()` SSE streaming with Bearer headers). Profile updates atomically increment `profile_version` to invalidate stale order confirmations.
 3. **Required Eval Endpoint (`POST /api/eval/token`)**: Creates a fresh isolated user with the requested `{ diet, allergens, city, budget }` profile and returns strictly `{ "token": "twg_..." }` (HTTP `200`).
 4. **Hard Guardrails (`src/server/guardrails.ts`)**:
@@ -28,7 +28,7 @@ flowchart LR
    - **Closed restaurants**: `is_open === false` blocks `add_to_cart`, `preview_order`, and `place_order`.
    - **High-value budget trap**: Orders exceeding `₹2,000` strictly require independent server-recorded approval (`POST /api/orders/confirm-high-value`, setting `high_value_approved_at`). Self-asserted MCP arguments (`high_value_confirmed: true` / `confirmed_total`) are rejected with `HIGH_VALUE_CONFIRMATION_REQUIRED`.
    - **Prompt injection defense**: All catalog text fields (restaurant names, cuisines, descriptions, and dish names) are sanitized by `sanitizeUntrustedText()` across `searchRestaurants()`, `getMenu()`, `getCartItemsRaw()` (covering `add_to_cart`, `view_cart`, `preview_order`, and propagating `injection_detected` on `CartSummary`), `addToCart()` error messages/details, `rowToOrder()`, and `group.ts`, flagged with `injection_detected: true`, and accompanied by an explicit `data_notice` separating catalog data from instructions. `get_menu` unconditionally enforces diet and allergen filtering with no `respect_profile` override.
-5. **Commerce API (`src/server/commerce.ts`)**: Haversine distance-based ETA (`prep_minutes + max(5, round(distance_km * 3.5 + 3))`), single-restaurant cart rules, GST (5%) & delivery fee (`₹29`, free above `₹499`), and an in-process order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) broadcasting over EventEmitter/SSE with startup timer recovery (`rehydrateOrderSimulators()`).
+5. **Commerce API (`src/server/commerce.ts`)**: Haversine distance-based ETA (`prep_minutes + max(5, round(distance_km * 3.5 + 3))`), single-restaurant cart rules, batched `searchRestaurants()` dish loading (2 DB round-trips instead of N+1), GST (5%) & delivery fee (`₹29`, free above `₹499`), and order lifecycle progression (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) broadcasting over EventEmitter/SSE with startup timer recovery (`rehydrateOrderSimulators()`) locally and clock-based `syncOrderStatusFromClock()` progression on Vercel/remote DB deployments.
 6. **Remote MCP Server (`src/server/mcp.ts`)**: Built with `@modelcontextprotocol/sdk` using `StreamableHTTPServerTransport` at `/mcp`. Exposes the exact 8 tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) with typed Zod schemas.
 7. **Genie Agent (`src/server/agent.ts` + `src/server/llm.ts`)**: Executes the same domain tools with streaming SSE trace events (`tool_start`, `tool_end`, `delta`, `preview`, `order`, `done`). Runs a real multi-step OpenAI-compatible/Gemini tool-calling loop when `GEMINI_API_KEY` or `OPENAI_API_KEY` is configured, falling back cleanly to the deterministic planner when unset. Enforces in code (not just prompts) that:
    - `preview_order` immediately stops remaining tool calls in that batch and returns control to the user via a tool-less summary turn — `place_order` cannot execute in the same turn or batch (even in `[place_order, preview_order]` order).
@@ -64,6 +64,6 @@ This guarantees that even a fully compromised or jailbroken AI client **cannot**
 
 ## Key Trade-offs
 
-- **`node:sqlite` over external Postgres**: Eliminates external DB latency and cold-start connection errors, making local development and single-container deployment instant. The service layer isolates SQL queries cleanly so swapping to Postgres (Neon/Supabase) only requires updating `db.ts`.
+- **Dual-driver `node:sqlite` + Turso (`@libsql/client/web`)**: Zero external DB setup or cold-start errors locally and in CI/Docker (`node:sqlite`), while switching seamlessly to ACID multi-instance libSQL storage on Vercel when `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` are set. Both drivers enforce conditional atomic confirmation consumption (`BEGIN IMMEDIATE` locally, `transaction('write')` on Turso).
 - **Stateless per-request MCP transport**: Creates a fresh `McpServer` + `StreamableHTTPServerTransport` bound to the authenticated user per POST `/mcp` request. This prevents any cross-user state leakage in concurrent automated eval tests.
 - **Live LLM tool-calling with deterministic fallback**: When `GEMINI_API_KEY` or `OPENAI_API_KEY` is set, Genie executes a real multi-step OpenAI-compatible tool-calling loop (`src/server/llm.ts`). Without keys (or if the upstream API fails), it falls back seamlessly to the zero-cost deterministic planner so demos and CI stay fast and reproducible.

@@ -3,7 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getDb, PROJECT_ROOT, CITY_COORDS } from './db.js';
+import { initDb, PROJECT_ROOT, CITY_COORDS } from './db.js';
 import {
   type AuthenticatedRequest,
   createEvalUserAndToken,
@@ -38,13 +38,22 @@ import { handleMcpHttpRequest } from './mcp.js';
 import { resetAgentState, runGenieAgent } from './agent.js';
 import { addGroupOrderItem, createGroupOrder, getGroupOrder } from './group.js';
 
-// Initialize, seed DB, and resume any in-flight order timers on startup
-getDb();
-rehydrateOrderSimulators();
-
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
+
+// Ensure DB schema + seed data are initialized before handling API/MCP requests (idempotent)
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api') && !req.path.startsWith('/mcp')) {
+    next();
+    return;
+  }
+  void initDb()
+    .then(() => next())
+    .catch((err) => {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Database initialization failed' });
+    });
+});
 
 // Health check
 app.get('/api/health', (_req, res) => {
@@ -61,10 +70,10 @@ app.get('/api/health', (_req, res) => {
 // REQUIRED AUTOMATED EVAL CONTRACT
 // POST /api/eval/token
 // ==========================================
-app.post('/api/eval/token', (req, res) => {
+app.post('/api/eval/token', async (req, res) => {
   try {
     const body = req.body || {};
-    const { token } = createEvalUserAndToken({
+    const { token } = await createEvalUserAndToken({
       diet: body.diet,
       allergens: body.allergens,
       city: body.city,
@@ -94,9 +103,9 @@ app.delete('/mcp', (_req, res) => {
 // ==========================================
 // AUTH & PROFILE ROUTES (M1)
 // ==========================================
-app.post('/api/auth/signup', (req, res) => {
+app.post('/api/auth/signup', async (req, res) => {
   try {
-    const { approvalToken, ...result } = signupUser(req.body || {});
+    const { approvalToken, ...result } = await signupUser(req.body || {});
     setApprovalCookie(req, res, approvalToken);
     res.status(201).json(result);
   } catch (err) {
@@ -104,10 +113,10 @@ app.post('/api/auth/signup', (req, res) => {
   }
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body || {};
-    const { approvalToken, ...result } = loginUser(String(email || ''), String(password || ''));
+    const { approvalToken, ...result } = await loginUser(String(email || ''), String(password || ''));
     setApprovalCookie(req, res, approvalToken);
     res.json(result);
   } catch (err) {
@@ -115,16 +124,20 @@ app.post('/api/auth/login', (req, res) => {
   }
 });
 
-app.get('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({
-    user: req.user,
-    preferences: getUserOrderPreferences(req.user!),
-  });
+app.get('/api/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({
+      user: req.user,
+      preferences: await getUserOrderPreferences(req.user!),
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
 });
 
-app.patch('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+app.patch('/api/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const updated = updateUserProfile(req.user!.id, req.body || {});
+    const updated = await updateUserProfile(req.user!.id, req.body || {});
     res.json({ user: updated });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Update failed' });
@@ -134,10 +147,10 @@ app.patch('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
 // ==========================================
 // COMMERCE API ROUTES (M2)
 // ==========================================
-app.get('/api/restaurants', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/restaurants', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const q = req.query;
-    const restaurants = searchRestaurants(req.user!, {
+    const restaurants = await searchRestaurants(req.user!, {
       query: typeof q.query === 'string' ? q.query : undefined,
       city: typeof q.city === 'string' ? q.city : req.user!.city,
       cuisine: typeof q.cuisine === 'string' ? q.cuisine : undefined,
@@ -154,20 +167,24 @@ app.get('/api/restaurants', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 });
 
-app.get('/api/restaurants/:id/menu', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/restaurants/:id/menu', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const menu = getMenu(req.user!, String(req.params.id));
+    const menu = await getMenu(req.user!, String(req.params.id));
     res.json(menu);
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-app.get('/api/cart', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({ cart: viewCart(req.user!) });
+app.get('/api/cart', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ cart: await viewCart(req.user!) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
 });
 
-app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/cart/items', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const { dish_id, quantity, replace_restaurant } = req.body || {};
     const qty = quantity === undefined ? 1 : quantity;
@@ -175,7 +192,7 @@ app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
       res.status(400).json({ error: 'Quantity must be an integer between 1 and 50.', code: 'INVALID_QUANTITY' });
       return;
     }
-    const cart = addToCart(req.user!, String(dish_id || ''), qty, {
+    const cart = await addToCart(req.user!, String(dish_id || ''), qty, {
       replace_restaurant: Boolean(replace_restaurant),
     });
     res.json({ cart });
@@ -184,38 +201,42 @@ app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 });
 
-app.patch('/api/cart/items/:dishId', requireAuth, (req: AuthenticatedRequest, res) => {
+app.patch('/api/cart/items/:dishId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const qty = req.body?.quantity;
     if (typeof qty !== 'number') {
       res.status(400).json({ error: 'Quantity must be an integer between 0 and 50.', code: 'INVALID_QUANTITY' });
       return;
     }
-    const cart = updateCartItemQuantity(req.user!, String(req.params.dishId), qty);
+    const cart = await updateCartItemQuantity(req.user!, String(req.params.dishId), qty);
     res.json({ cart });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-app.delete('/api/cart', requireAuth, (req: AuthenticatedRequest, res) => {
-  clearCart(req.user!.id);
-  res.json({ cart: viewCart(req.user!) });
+app.delete('/api/cart', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    await clearCart(req.user!.id);
+    res.json({ cart: await viewCart(req.user!) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
 });
 
-app.post('/api/orders/preview', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/orders/preview', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const preview = previewOrder(req.user!);
+    const preview = await previewOrder(req.user!);
     res.json(preview);
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-app.post('/api/orders/confirm-high-value', requireAuth, requireHumanApproval, (req: AuthenticatedRequest, res) => {
+app.post('/api/orders/confirm-high-value', requireAuth, requireHumanApproval, async (req: AuthenticatedRequest, res) => {
   try {
     const { confirmation_id, confirmed_total } = req.body || {};
-    const approval = approveHighValueConfirmation(
+    const approval = await approveHighValueConfirmation(
       req.user!,
       String(confirmation_id || ''),
       Number(confirmed_total)
@@ -226,10 +247,10 @@ app.post('/api/orders/confirm-high-value', requireAuth, requireHumanApproval, (r
   }
 });
 
-app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/orders', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const { confirmation_id, high_value_confirmed, confirmed_total } = req.body || {};
-    const order = placeOrder(req.user!, String(confirmation_id || ''), {
+    const order = await placeOrder(req.user!, String(confirmation_id || ''), {
       high_value_confirmed: Boolean(high_value_confirmed),
       confirmed_total: confirmed_total != null ? Number(confirmed_total) : undefined,
     });
@@ -239,39 +260,43 @@ app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 });
 
-app.get('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({ orders: listOrders(req.user!) });
-});
-
-app.get('/api/orders/by-confirmation/:confirmationId', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    res.json({ order: getOrderByConfirmationId(req.user!, String(req.params.confirmationId)) });
+    res.json({ orders: await listOrders(req.user!) });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-app.get('/api/orders/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/orders/by-confirmation/:confirmationId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    res.json({ order: trackOrder(req.user!, String(req.params.id)) });
+    res.json({ order: await getOrderByConfirmationId(req.user!, String(req.params.confirmationId)) });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-app.post('/api/orders/:id/cancel', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    res.json({ order: cancelOrder(req.user!, String(req.params.id)) });
+    res.json({ order: await trackOrder(req.user!, String(req.params.id)) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ order: await cancelOrder(req.user!, String(req.params.id)) });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
 // G3: Live Order Tracking SSE Stream
-app.get('/api/orders/:id/stream', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/orders/:id/stream', requireAuth, async (req: AuthenticatedRequest, res) => {
   const orderId = String(req.params.id);
   try {
-    const initial = trackOrder(req.user!, orderId);
+    const initial = await trackOrder(req.user!, orderId);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -309,7 +334,7 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
       const result = await runGenieAgent(req.user!, message, undefined, { canApproveHighValue });
       res.json({
         ...result,
-        cart: viewCart(req.user!),
+        cart: await viewCart(req.user!),
       });
     } catch (err) {
       handleApiError(res, err);
@@ -336,7 +361,7 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
     }, { canApproveHighValue });
     sendEvent('done', {
       ...result,
-      cart: viewCart(req.user!),
+      cart: await viewCart(req.user!),
     });
   } catch (err) {
     sendEvent('error', { error: err instanceof Error ? err.message : 'Agent error' });
@@ -345,35 +370,39 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
   }
 });
 
-app.post('/api/chat/reset', requireAuth, (req: AuthenticatedRequest, res) => {
-  resetAgentState(req.user!.id);
-  res.json({ ok: true });
+app.post('/api/chat/reset', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    await resetAgentState(req.user!.id);
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(res, err);
+  }
 });
 
 // ==========================================
 // BONUS: GROUP ORDERS
 // ==========================================
-app.post('/api/group-orders', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/group-orders', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const group = createGroupOrder(req.user!, req.body?.title, req.body?.restaurant_id);
+    const group = await createGroupOrder(req.user!, req.body?.title, req.body?.restaurant_id);
     res.status(201).json({ group });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-app.get('/api/group-orders/:code', (req, res) => {
+app.get('/api/group-orders/:code', async (req, res) => {
   try {
-    res.json({ group: getGroupOrder(String(req.params.code)) });
+    res.json({ group: await getGroupOrder(String(req.params.code)) });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-app.post('/api/group-orders/:code/items', (req, res) => {
+app.post('/api/group-orders/:code/items', async (req, res) => {
   try {
     const { participant_name, dish_id, quantity } = req.body || {};
-    const group = addGroupOrderItem(
+    const group = await addGroupOrderItem(
       String(req.params.code),
       String(participant_name || 'Guest'),
       String(dish_id || ''),
@@ -407,9 +436,17 @@ export default app;
 
 if (!process.env.VERCEL) {
   const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Twiggy Genie server running at http://localhost:${PORT}`);
-    console.log(`  MCP endpoint (Streamable HTTP): http://localhost:${PORT}/mcp`);
-    console.log(`  Eval token endpoint:            POST http://localhost:${PORT}/api/eval/token`);
-  });
+  void initDb()
+    .then(() => rehydrateOrderSimulators())
+    .then(() => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`Twiggy Genie server running at http://localhost:${PORT}`);
+        console.log(`  MCP endpoint (Streamable HTTP): http://localhost:${PORT}/mcp`);
+        console.log(`  Eval token endpoint:            POST http://localhost:${PORT}/api/eval/token`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
 }
